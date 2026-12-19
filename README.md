@@ -1,3 +1,5 @@
+> 镜像自 [henjicc/say-it](https://github.com/henjicc/say-it)，原仓库更新由 GitHub Actions 自动同步。
+
 <div align="center">
   <img src="docs/images/icon.png" width="96" height="96" alt="说吧！ Logo">
 
