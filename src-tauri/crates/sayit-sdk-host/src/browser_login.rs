@@ -1,7 +1,8 @@
 //! 原生插件浏览器登录（Windows WebView2 / macOS WKWebView），不依赖 Tauri。
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -163,17 +164,42 @@ fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
     false
 }
 
-fn reject_if_symlink_or_reparse(path: &Path) -> Result<(), String> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if is_symlink_or_reparse_point(&meta) {
-                return Err(format!("拒绝访问符号链接或重解析点目录：{}", path.display()));
-            }
-            Ok(())
+#[cfg(target_os = "macos")]
+fn is_macos_system_root_symlink(path: &Path) -> bool {
+    let expected = if path == Path::new("/var") {
+        "private/var"
+    } else if path == Path::new("/tmp") {
+        "private/tmp"
+    } else {
+        return false;
+    };
+    std::fs::read_link(path).ok().is_some_and(|target| {
+        target == Path::new(expected) || target == Path::new(&format!("/{expected}"))
+    })
+}
+
+fn reject_symlink_in_path(path: &Path) -> Result<(), String> {
+    let mut probe = PathBuf::new();
+    for comp in path.components() {
+        probe.push(comp);
+        if matches!(comp, Component::Prefix(_) | Component::RootDir) {
+            continue;
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(format!("读取目录信息失败（{}）：{err}", path.display())),
+        match std::fs::symlink_metadata(&probe) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) {
+                    #[cfg(target_os = "macos")]
+                    if is_macos_system_root_symlink(&probe) {
+                        continue;
+                    }
+                    return Err(format!("拒绝访问符号链接或重解析点目录：{}", probe.display()));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(format!("读取目录信息失败（{}）：{err}", probe.display())),
+        }
     }
+    Ok(())
 }
 
 fn remove_dir_tree_no_follow(dir: &Path) -> Result<(), String> {
@@ -243,8 +269,50 @@ fn validate_login_open_inputs(
     if !is_navigation_allowed(&login_url, &allowed_hosts) {
         return Err("插件登录地址不在允许的 HTTPS 域名白名单内".into());
     }
-    reject_if_symlink_or_reparse(data_dir)?;
+    reject_symlink_in_path(data_dir)?;
     Ok((login_url, allowed_hosts))
+}
+
+type OnClosedCallback = Box<dyn FnOnce() + Send + 'static>;
+
+#[derive(Clone, Default)]
+struct OnClosedHook(Arc<Mutex<Option<OnClosedCallback>>>);
+
+impl OnClosedHook {
+    fn new(callback: Option<OnClosedCallback>) -> Self {
+        Self(Arc::new(Mutex::new(callback)))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn has_callback(&self) -> bool {
+        match self.0.lock() {
+            Ok(guard) => guard.is_some(),
+            Err(poisoned) => poisoned.into_inner().is_some(),
+        }
+    }
+
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+    fn fire(&self) {
+        let callback = match self.0.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(cb) = callback {
+            cb();
+        }
+    }
+
+    #[cfg(windows)]
+    fn disarm(&self) {
+        match self.0.lock() {
+            Ok(mut guard) => {
+                let _ = guard.take();
+            }
+            Err(poisoned) => {
+                let _ = poisoned.into_inner().take();
+            }
+        }
+    }
 }
 
 pub struct BrowserLoginSession {
@@ -264,8 +332,9 @@ impl BrowserLoginSession {
         provider_id: &str,
         data_dir: PathBuf,
         browser: PluginBrowserSessionManifest,
+        on_closed: Option<Box<dyn FnOnce() + Send + 'static>>,
     ) -> Result<Self, String> {
-        Self::open_with_visibility(plugin_id, provider_id, data_dir, browser, true)
+        Self::open_with_visibility(plugin_id, provider_id, data_dir, browser, true, on_closed)
     }
 
     fn open_with_visibility(
@@ -274,6 +343,7 @@ impl BrowserLoginSession {
         data_dir: PathBuf,
         browser: PluginBrowserSessionManifest,
         visible: bool,
+        on_closed: Option<Box<dyn FnOnce() + Send + 'static>>,
     ) -> Result<Self, String> {
         let (login_url, allowed_hosts) = validate_login_open_inputs(&data_dir, &browser)?;
         let title = browser
@@ -292,6 +362,7 @@ impl BrowserLoginSession {
             user_agent: browser.user_agent.clone(),
             init_script: browser.initialization_script.clone(),
             visible,
+            on_closed: OnClosedHook::new(on_closed),
         })?;
         Ok(Self {
             browser,
@@ -409,6 +480,7 @@ pub fn silent_refresh(
         data_dir,
         browser.clone(),
         false,
+        None,
     )?;
     session.backend.wait_ready(Duration::from_millis(SILENT_READY_TIMEOUT_MS))?;
     let existing = session.read_browser_cookies()?;
@@ -432,7 +504,7 @@ fn clear_profile_data_after_close(data_dir: &Path) -> Result<(), String> {
     // WebView2 子进程退出时可能短暂占用目录句柄，仅对普通删除失败做短暂退避，符号链接校验拒绝立即返回。
     #[cfg(windows)]
     {
-        reject_if_symlink_or_reparse(data_dir)?;
+        reject_symlink_in_path(data_dir)?;
         let deadline = Instant::now() + Duration::from_millis(1_500);
         loop {
             match clear_profile_data(data_dir) {
@@ -462,6 +534,7 @@ struct OpenParams {
     user_agent: Option<String>,
     init_script: Option<String>,
     visible: bool,
+    on_closed: OnClosedHook,
 }
 
 #[cfg(windows)]
@@ -477,7 +550,7 @@ mod windows_impl {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::rc::Rc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{mpsc, Arc, Mutex, OnceLock};
     use std::thread::JoinHandle;
     use std::time::Duration;
@@ -515,7 +588,8 @@ mod windows_impl {
     };
 
     use super::{
-        dedup_cookies, is_navigation_allowed, OpenParams, CLOSED_WINDOW_ERROR,
+        dedup_cookies, is_navigation_allowed, reject_symlink_in_path, OnClosedHook, OpenParams,
+        CLOSED_WINDOW_ERROR,
     };
 
     const WINDOW_CLASS_NAME: PCWSTR = w!("SayItPluginLoginWindow");
@@ -525,7 +599,7 @@ mod windows_impl {
     const WINDOW_CLIENT_WIDTH: i32 = 1200;
     const WINDOW_CLIENT_HEIGHT: i32 = 860;
 
-    enum StaCommand {
+    pub(super) enum StaCommand {
         Focus {
             reply: mpsc::Sender<Result<(), String>>,
         },
@@ -591,6 +665,7 @@ mod windows_impl {
 
     struct StaState {
         hwnd: HWND,
+        hwnd_raw: Arc<AtomicUsize>,
         visible: bool,
         login_url: String,
         allowed_hosts: Vec<String>,
@@ -601,28 +676,34 @@ mod windows_impl {
         webview: Option<ICoreWebView2>,
         cmd_rx: mpsc::Receiver<StaCommand>,
         closed: Arc<AtomicBool>,
+        on_closed: OnClosedHook,
         init_tx: Option<mpsc::Sender<Result<(), String>>>,
         nav_completed: bool,
         ready_waiters: Vec<mpsc::Sender<Result<(), String>>>,
     }
 
     pub struct PlatformSession {
-        hwnd_raw: usize,
+        hwnd_raw: Arc<AtomicUsize>,
         cmd_tx: Mutex<mpsc::Sender<StaCommand>>,
         closed: Arc<AtomicBool>,
+        on_closed: OnClosedHook,
         thread: Mutex<Option<JoinHandle<()>>>,
     }
 
     impl PlatformSession {
         pub fn open(params: OpenParams) -> Result<Self, String> {
+            reject_symlink_in_path(&params.data_dir)?;
             std::fs::create_dir_all(&params.data_dir)
                 .map_err(|err| format!("创建插件登录数据目录失败：{err}"))?;
 
             let (cmd_tx, cmd_rx) = mpsc::channel::<StaCommand>();
-            let (hwnd_tx, hwnd_rx) = mpsc::channel::<Result<usize, String>>();
+            let (hwnd_tx, hwnd_rx) = mpsc::channel::<Result<(), String>>();
             let (init_tx, init_rx) = mpsc::channel::<Result<(), String>>();
             let closed = Arc::new(AtomicBool::new(false));
             let closed_thread = Arc::clone(&closed);
+            let hwnd_raw = Arc::new(AtomicUsize::new(0));
+            let hwnd_raw_thread = Arc::clone(&hwnd_raw);
+            let on_closed = params.on_closed.clone();
 
             let suffix = sanitize_thread_suffix(if params.provider_id.trim().is_empty() {
                 &params.plugin_id
@@ -633,36 +714,62 @@ mod windows_impl {
             let thread = std::thread::Builder::new()
                 .name(thread_name)
                 .spawn(move || {
-                    run_sta_thread(params, cmd_rx, hwnd_tx, init_tx, closed_thread);
+                    run_sta_thread(
+                        params,
+                        cmd_rx,
+                        hwnd_tx,
+                        init_tx,
+                        closed_thread,
+                        hwnd_raw_thread,
+                    );
                 })
                 .map_err(|err| format!("启动插件登录窗口线程失败：{err}"))?;
 
-            let hwnd_raw = match hwnd_rx.recv_timeout(INIT_TIMEOUT) {
-                Ok(Ok(raw)) => raw,
+            match hwnd_rx.recv_timeout(INIT_TIMEOUT) {
+                Ok(Ok(())) => {}
                 Ok(Err(err)) => {
+                    on_closed.disarm();
                     let _ = thread.join();
                     return Err(err);
                 }
                 Err(_) => {
+                    on_closed.disarm();
+                    closed.store(true, Ordering::SeqCst);
+                    drop(hwnd_rx);
+                    let _ = cmd_tx.send(StaCommand::Close);
+                    let raw = hwnd_raw.load(Ordering::SeqCst);
+                    if raw != 0 {
+                        unsafe {
+                            let _ = PostMessageW(
+                                HWND(raw as *mut core::ffi::c_void),
+                                WM_APP_CMD,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
                     let _ = thread.join();
                     return Err("创建插件登录窗口超时".into());
                 }
-            };
+            }
 
             let session = Self {
                 hwnd_raw,
                 cmd_tx: Mutex::new(cmd_tx),
                 closed,
+                on_closed,
                 thread: Mutex::new(Some(thread)),
             };
 
             match init_rx.recv_timeout(INIT_TIMEOUT) {
                 Ok(Ok(())) => Ok(session),
                 Ok(Err(err)) => {
+                    session.on_closed.disarm();
                     session.close();
                     Err(err)
                 }
                 Err(_) => {
+                    session.on_closed.disarm();
                     session.close();
                     Err("初始化 WebView2 登录环境超时".into())
                 }
@@ -714,14 +821,15 @@ mod windows_impl {
         }
 
         pub fn close(&self) {
-            self.closed.store(true, Ordering::Release);
+            self.closed.store(true, Ordering::SeqCst);
             if let Ok(tx) = self.cmd_tx.lock() {
                 let _ = tx.send(StaCommand::Close);
             }
-            if self.hwnd_raw != 0 {
+            let raw = self.hwnd_raw.load(Ordering::Acquire);
+            if raw != 0 {
                 unsafe {
                     let _ = PostMessageW(
-                        HWND(self.hwnd_raw as *mut core::ffi::c_void),
+                        HWND(raw as *mut core::ffi::c_void),
                         WM_APP_CMD,
                         WPARAM(0),
                         LPARAM(0),
@@ -738,7 +846,7 @@ mod windows_impl {
         }
 
         fn post_command(&self, cmd: StaCommand) -> Result<(), String> {
-            if self.closed.load(Ordering::Acquire) {
+            if self.closed.load(Ordering::Acquire) || self.hwnd_raw.load(Ordering::Acquire) == 0 {
                 return Err(CLOSED_WINDOW_ERROR.into());
             }
             {
@@ -748,9 +856,13 @@ mod windows_impl {
                     .map_err(|_| "插件登录窗口命令队列锁失败".to_string())?;
                 tx.send(cmd).map_err(|_| CLOSED_WINDOW_ERROR.to_string())?;
             }
+            let raw = self.hwnd_raw.load(Ordering::Acquire);
+            if raw == 0 {
+                return Err(CLOSED_WINDOW_ERROR.into());
+            }
             let posted = unsafe {
                 PostMessageW(
-                    HWND(self.hwnd_raw as *mut core::ffi::c_void),
+                    HWND(raw as *mut core::ffi::c_void),
                     WM_APP_CMD,
                     WPARAM(0),
                     LPARAM(0),
@@ -824,10 +936,12 @@ mod windows_impl {
     fn run_sta_thread(
         params: OpenParams,
         cmd_rx: mpsc::Receiver<StaCommand>,
-        hwnd_tx: mpsc::Sender<Result<usize, String>>,
+        hwnd_tx: mpsc::Sender<Result<(), String>>,
         init_tx: mpsc::Sender<Result<(), String>>,
         closed: Arc<AtomicBool>,
+        hwnd_raw: Arc<AtomicUsize>,
     ) {
+        let on_closed = params.on_closed;
         let _com = match ComGuard::init_sta() {
             Ok(guard) => guard,
             Err(err) => {
@@ -840,6 +954,10 @@ mod windows_impl {
         if let Err(err) = ensure_window_class_registered() {
             closed.store(true, Ordering::Release);
             let _ = hwnd_tx.send(Err(err));
+            return;
+        }
+
+        if closed.load(Ordering::Acquire) {
             return;
         }
 
@@ -887,6 +1005,7 @@ mod windows_impl {
 
         let sta_state = Rc::new(RefCell::new(StaState {
             hwnd,
+            hwnd_raw: Arc::clone(&hwnd_raw),
             visible: params.visible,
             login_url: params.login_url,
             allowed_hosts: params.allowed_hosts,
@@ -897,6 +1016,7 @@ mod windows_impl {
             webview: None,
             cmd_rx,
             closed: Arc::clone(&closed),
+            on_closed,
             init_tx: Some(init_tx),
             nav_completed: false,
             ready_waiters: Vec::new(),
@@ -907,6 +1027,14 @@ mod windows_impl {
             set_window_userdata(hwnd, raw_state_ptr as isize);
         }
 
+        if closed.load(Ordering::SeqCst) {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            finalize_sta_thread(&sta_state);
+            return;
+        }
+
         if params.visible {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_SHOW);
@@ -914,10 +1042,12 @@ mod windows_impl {
             }
         }
 
-        if hwnd_tx.send(Ok(hwnd.0 as usize)).is_err() {
+        hwnd_raw.store(hwnd.0 as usize, Ordering::SeqCst);
+        if hwnd_tx.send(Ok(())).is_err() || closed.load(Ordering::SeqCst) {
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
+            finalize_sta_thread(&sta_state);
             return;
         }
 
@@ -935,14 +1065,21 @@ mod windows_impl {
             }
         }
 
-        // 若未经过 WM_DESTROY 就退出了消息循环，兜底回收 GWLP_USERDATA 持有的 Rc 与 COM 对象。
-        let leftover = unsafe { set_window_userdata(hwnd, 0) };
-        if leftover != 0 {
-            unsafe {
-                let _ = Rc::from_raw(leftover as *const RefCell<StaState>);
+        finalize_sta_thread(&sta_state);
+    }
+
+    fn finalize_sta_thread(sta_state: &Rc<RefCell<StaState>>) {
+        // 若未经过 WM_DESTROY 就退出，兜底回收 GWLP_USERDATA 持有的 Rc 与 COM 对象。
+        let current_hwnd = sta_state.borrow().hwnd;
+        if !current_hwnd.0.is_null() {
+            let leftover = unsafe { set_window_userdata(current_hwnd, 0) };
+            if leftover != 0 {
+                unsafe {
+                    let _ = Rc::from_raw(leftover as *const RefCell<StaState>);
+                }
             }
         }
-        cleanup_sta_state(&sta_state);
+        cleanup_sta_state(sta_state);
     }
 
     fn start_webview2_initialization(
@@ -959,7 +1096,16 @@ mod windows_impl {
 
         let env_handler =
             CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |res, env_opt| {
-                if state_env.borrow().closed.load(Ordering::Acquire) {
+                let (is_closed, hwnd) = {
+                    let st = state_env.borrow();
+                    (st.closed.load(Ordering::Acquire), st.hwnd)
+                };
+                if is_closed {
+                    if !hwnd.0.is_null() {
+                        unsafe {
+                            let _ = DestroyWindow(hwnd);
+                        }
+                    }
                     return Ok(());
                 }
                 if let Err(err) = res {
@@ -1019,10 +1165,19 @@ mod windows_impl {
         ctrl_res: windows::core::Result<()>,
         ctrl_opt: Option<ICoreWebView2Controller>,
     ) {
-        if state.borrow().closed.load(Ordering::Acquire) {
+        let (is_closed, hwnd) = {
+            let st = state.borrow();
+            (st.closed.load(Ordering::Acquire), st.hwnd)
+        };
+        if is_closed {
             if let Some(ctrl) = ctrl_opt {
                 unsafe {
                     let _ = ctrl.Close();
+                }
+            }
+            if !hwnd.0.is_null() {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
                 }
             }
             return;
@@ -1155,7 +1310,16 @@ mod windows_impl {
             let webview_script = webview.clone();
             let script_handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(
                 Box::new(move |res, _script_id| {
-                    if state_script.borrow().closed.load(Ordering::Acquire) {
+                    let (is_closed, hwnd) = {
+                        let st = state_script.borrow();
+                        (st.closed.load(Ordering::Acquire), st.hwnd)
+                    };
+                    if is_closed {
+                        if !hwnd.0.is_null() {
+                            unsafe {
+                                let _ = DestroyWindow(hwnd);
+                            }
+                        }
                         return Ok(());
                     }
                     if let Err(err) = res {
@@ -1232,9 +1396,11 @@ mod windows_impl {
     }
 
     fn cleanup_sta_state(state: &Rc<RefCell<StaState>>) {
-        let (controller, init_tx, waiters) = {
+        let (controller, init_tx, waiters, on_closed) = {
             let mut st = state.borrow_mut();
             st.closed.store(true, Ordering::Release);
+            st.hwnd_raw.store(0, Ordering::Release);
+            st.hwnd = HWND::default();
             let controller = st.controller.take();
             st.webview = None;
             st.environment = None;
@@ -1243,7 +1409,8 @@ mod windows_impl {
             while let Ok(cmd) = st.cmd_rx.try_recv() {
                 fail_command(cmd, CLOSED_WINDOW_ERROR);
             }
-            (controller, init_tx, waiters)
+            let on_closed = st.on_closed.clone();
+            (controller, init_tx, waiters, on_closed)
         };
         if let Some(ctrl) = controller {
             unsafe {
@@ -1256,110 +1423,142 @@ mod windows_impl {
         for tx in waiters {
             let _ = tx.send(Err(CLOSED_WINDOW_ERROR.into()));
         }
+        on_closed.fire();
+    }
+
+    pub(super) fn process_drained_commands(
+        commands: Vec<StaCommand>,
+        closed: &AtomicBool,
+        mut on_close: impl FnMut(),
+        mut on_active: impl FnMut(StaCommand),
+    ) {
+        let mut iter = commands.into_iter();
+        while let Some(cmd) = iter.next() {
+            // StaCommand::Close 必须在 closed 判定之前处理：PlatformSession::close 会先将
+            // closed 置为 true 再投递 Close，否则窗口无法销毁、STA 消息循环永久阻塞。
+            if matches!(cmd, StaCommand::Close) {
+                on_close();
+                for remaining in iter {
+                    fail_command(remaining, CLOSED_WINDOW_ERROR);
+                }
+                break;
+            }
+            if closed.load(Ordering::Acquire) {
+                fail_command(cmd, CLOSED_WINDOW_ERROR);
+                continue;
+            }
+            on_active(cmd);
+        }
     }
 
     fn drain_and_handle_commands(state: &Rc<RefCell<StaState>>) {
-        let commands: Vec<StaCommand> = {
+        let (commands, closed) = {
             let st = state.borrow();
             let mut out = Vec::new();
             while let Ok(cmd) = st.cmd_rx.try_recv() {
                 out.push(cmd);
             }
-            out
+            (out, Arc::clone(&st.closed))
         };
 
-        for cmd in commands {
-            let (hwnd, controller, webview, closed) = {
-                let st = state.borrow();
-                (
-                    st.hwnd,
-                    st.controller.clone(),
-                    st.webview.clone(),
-                    st.closed.load(Ordering::Acquire),
-                )
-            };
-            if closed {
-                fail_command(cmd, CLOSED_WINDOW_ERROR);
-                continue;
-            }
-            match cmd {
-                StaCommand::Close => {
-                    if !hwnd.0.is_null() {
-                        unsafe {
-                            let _ = DestroyWindow(hwnd);
-                        }
-                    }
-                    break;
-                }
-                StaCommand::Focus { reply } => {
+        process_drained_commands(
+            commands,
+            &closed,
+            || {
+                let hwnd = state.borrow().hwnd;
+                if !hwnd.0.is_null() {
                     unsafe {
-                        let show_cmd = if IsIconic(hwnd).as_bool() {
-                            SW_RESTORE
-                        } else {
-                            SW_SHOW
-                        };
-                        let _ = ShowWindow(hwnd, show_cmd);
-                        let _ = SetForegroundWindow(hwnd);
+                        let _ = DestroyWindow(hwnd);
                     }
-                    if let Some(ctrl) = controller {
-                        unsafe {
-                            let _ = ctrl.SetIsVisible(true);
-                            let _ = ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                }
+            },
+            |cmd| {
+                let (hwnd, controller, webview) = {
+                    let st = state.borrow();
+                    (st.hwnd, st.controller.clone(), st.webview.clone())
+                };
+                handle_active_command(state, hwnd, controller, webview, cmd);
+            },
+        );
+    }
+
+    fn handle_active_command(
+        state: &Rc<RefCell<StaState>>,
+        hwnd: HWND,
+        controller: Option<ICoreWebView2Controller>,
+        webview: Option<ICoreWebView2>,
+        cmd: StaCommand,
+    ) {
+        match cmd {
+            StaCommand::Close => unreachable!("Close 已在 process_drained_commands 前置处理"),
+            StaCommand::Focus { reply } => {
+                unsafe {
+                    let show_cmd = if IsIconic(hwnd).as_bool() {
+                        SW_RESTORE
+                    } else {
+                        SW_SHOW
+                    };
+                    let _ = ShowWindow(hwnd, show_cmd);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                if let Some(ctrl) = controller {
+                    unsafe {
+                        let _ = ctrl.SetIsVisible(true);
+                        let _ = ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                    }
+                }
+                let _ = reply.send(Ok(()));
+            }
+            StaCommand::WaitReady { reply } => {
+                let mut reply_opt = Some(reply);
+                let ready = {
+                    let mut st = state.borrow_mut();
+                    if st.nav_completed {
+                        true
+                    } else {
+                        if let Some(tx) = reply_opt.take() {
+                            st.ready_waiters.push(tx);
                         }
+                        false
                     }
+                };
+                if ready {
+                    if let Some(tx) = reply_opt {
+                        let _ = tx.send(Ok(()));
+                    }
+                }
+            }
+            StaCommand::EvalScript { script, reply } => {
+                let Some(wv) = webview else {
+                    let _ = reply.send(Err("登录窗口尚未初始化完成".into()));
+                    return;
+                };
+                let wide = to_wide_null(&script);
+                let reply_cb = reply.clone();
+                let handler = ExecuteScriptCompletedHandler::create(Box::new(
+                    move |res, _result| {
+                        let _ = reply_cb
+                            .send(res.map_err(|err| format!("执行登录页脚本失败：{err}")));
+                        Ok(())
+                    },
+                ));
+                if let Err(err) = unsafe { wv.ExecuteScript(PCWSTR(wide.as_ptr()), &handler) } {
+                    let _ = reply.send(Err(format!("调用登录页脚本失败：{err}")));
+                }
+            }
+            StaCommand::GetCookies { urls, reply } => {
+                let Some(wv) = webview else {
+                    let _ = reply.send(Err("登录窗口尚未初始化完成".into()));
+                    return;
+                };
+                handle_get_cookies(&wv, urls, reply);
+            }
+            StaCommand::ClearBrowsingData { reply } => {
+                let Some(wv) = webview else {
                     let _ = reply.send(Ok(()));
-                }
-                StaCommand::WaitReady { reply } => {
-                    let mut reply_opt = Some(reply);
-                    let ready = {
-                        let mut st = state.borrow_mut();
-                        if st.nav_completed {
-                            true
-                        } else {
-                            if let Some(tx) = reply_opt.take() {
-                                st.ready_waiters.push(tx);
-                            }
-                            false
-                        }
-                    };
-                    if ready {
-                        if let Some(tx) = reply_opt {
-                            let _ = tx.send(Ok(()));
-                        }
-                    }
-                }
-                StaCommand::EvalScript { script, reply } => {
-                    let Some(wv) = webview else {
-                        let _ = reply.send(Err("登录窗口尚未初始化完成".into()));
-                        continue;
-                    };
-                    let wide = to_wide_null(&script);
-                    let reply_cb = reply.clone();
-                    let handler = ExecuteScriptCompletedHandler::create(Box::new(
-                        move |res, _result| {
-                            let _ = reply_cb
-                                .send(res.map_err(|err| format!("执行登录页脚本失败：{err}")));
-                            Ok(())
-                        },
-                    ));
-                    if let Err(err) = unsafe { wv.ExecuteScript(PCWSTR(wide.as_ptr()), &handler) } {
-                        let _ = reply.send(Err(format!("调用登录页脚本失败：{err}")));
-                    }
-                }
-                StaCommand::GetCookies { urls, reply } => {
-                    let Some(wv) = webview else {
-                        let _ = reply.send(Err("登录窗口尚未初始化完成".into()));
-                        continue;
-                    };
-                    handle_get_cookies(&wv, urls, reply);
-                }
-                StaCommand::ClearBrowsingData { reply } => {
-                    let Some(wv) = webview else {
-                        let _ = reply.send(Ok(()));
-                        continue;
-                    };
-                    handle_clear_browsing_data(&wv, reply);
-                }
+                    return;
+                };
+                handle_clear_browsing_data(&wv, reply);
             }
         }
     }
@@ -1636,45 +1835,68 @@ mod macos_impl {
 
     use serde_json::Value;
 
-    use super::{dedup_cookies, OpenParams, CLOSED_WINDOW_ERROR};
+    use super::{dedup_cookies, OnClosedHook, OpenParams, CLOSED_WINDOW_ERROR};
 
     extern "C" {
-        fn sayit_mac_free_string(value: *mut c_char);
-        fn sayit_mac_browser_login_open(
+        fn sayit_sdk_mac_free_string(value: *mut c_char);
+        fn sayit_sdk_mac_browser_login_open(
             title: *const c_char,
             login_url: *const c_char,
             allowed_hosts_json: *const c_char,
             user_agent: *const c_char,
             init_script: *const c_char,
             visible: bool,
+            on_closed: Option<unsafe extern "C" fn(*mut c_void)>,
+            free_ctx: Option<unsafe extern "C" fn(*mut c_void)>,
+            on_closed_ctx: *mut c_void,
             out_err: *mut *mut c_char,
         ) -> *mut c_void;
-        fn sayit_mac_browser_login_focus(handle: *mut c_void);
-        fn sayit_mac_browser_login_wait_ready(
+        fn sayit_sdk_mac_browser_login_focus(handle: *mut c_void);
+        fn sayit_sdk_mac_browser_login_wait_ready(
             handle: *mut c_void,
             timeout_ms: u64,
             out_err: *mut *mut c_char,
         ) -> bool;
-        fn sayit_mac_browser_login_eval(
+        fn sayit_sdk_mac_browser_login_eval(
             handle: *mut c_void,
             script: *const c_char,
             out_err: *mut *mut c_char,
         ) -> bool;
-        fn sayit_mac_browser_login_get_cookies_json(
+        fn sayit_sdk_mac_browser_login_get_cookies_json(
             handle: *mut c_void,
             allowed_urls_json: *const c_char,
             out_err: *mut *mut c_char,
         ) -> *mut c_char;
-        fn sayit_mac_browser_login_clear_data(
+        fn sayit_sdk_mac_browser_login_clear_data(
             handle: *mut c_void,
             out_err: *mut *mut c_char,
         ) -> bool;
-        fn sayit_mac_browser_login_close(handle: *mut c_void);
+        fn sayit_sdk_mac_browser_login_close(handle: *mut c_void);
+    }
+
+    unsafe extern "C" fn mac_on_closed_trampoline(ctx: *mut c_void) {
+        if ctx.is_null() {
+            return;
+        }
+        let hook = &*(ctx as *const OnClosedHook);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            hook.fire();
+        }));
+    }
+
+    unsafe extern "C" fn mac_free_ctx_trampoline(ctx: *mut c_void) {
+        if ctx.is_null() {
+            return;
+        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(Box::from_raw(ctx as *mut OnClosedHook));
+        }));
     }
 
     pub struct PlatformSession {
         // 读锁供并发调用 focus/eval/get_cookies，写锁仅在 close 时独占取出句柄，避免跨线程 UAF。
         handle: RwLock<Option<usize>>,
+        on_closed: OnClosedHook,
     }
 
     impl PlatformSession {
@@ -1698,15 +1920,28 @@ mod macos_impl {
                 .map(|s| to_cstring(s, "初始化脚本"))
                 .transpose()?;
 
+            let (on_closed_cb, free_ctx_cb, on_closed_ctx) = if params.on_closed.has_callback() {
+                (
+                    Some(mac_on_closed_trampoline as unsafe extern "C" fn(*mut c_void)),
+                    Some(mac_free_ctx_trampoline as unsafe extern "C" fn(*mut c_void)),
+                    Box::into_raw(Box::new(params.on_closed.clone())) as *mut c_void,
+                )
+            } else {
+                (None, None, ptr::null_mut())
+            };
+
             let mut out_err: *mut c_char = ptr::null_mut();
             let raw = unsafe {
-                sayit_mac_browser_login_open(
+                sayit_sdk_mac_browser_login_open(
                     title_c.as_ptr(),
                     login_url_c.as_ptr(),
                     allowed_hosts_c.as_ptr(),
                     user_agent_c.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
                     init_script_c.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
                     params.visible,
+                    on_closed_cb,
+                    free_ctx_cb,
+                    on_closed_ctx,
                     &mut out_err,
                 )
             };
@@ -1716,6 +1951,7 @@ mod macos_impl {
             }
             Ok(Self {
                 handle: RwLock::new(Some(raw as usize)),
+                on_closed: params.on_closed,
             })
         }
 
@@ -1728,7 +1964,7 @@ mod macos_impl {
                 return Err(CLOSED_WINDOW_ERROR.into());
             };
             unsafe {
-                sayit_mac_browser_login_focus(raw as *mut c_void);
+                sayit_sdk_mac_browser_login_focus(raw as *mut c_void);
             }
             Ok(())
         }
@@ -1744,7 +1980,7 @@ mod macos_impl {
             let timeout_ms = timeout.as_millis().min(u64::MAX as u128) as u64;
             let mut out_err: *mut c_char = ptr::null_mut();
             let ok = unsafe {
-                sayit_mac_browser_login_wait_ready(raw as *mut c_void, timeout_ms, &mut out_err)
+                sayit_sdk_mac_browser_login_wait_ready(raw as *mut c_void, timeout_ms, &mut out_err)
             };
             let err_msg = take_mac_string(out_err);
             if ok {
@@ -1765,7 +2001,7 @@ mod macos_impl {
             };
             let mut out_err: *mut c_char = ptr::null_mut();
             let ok = unsafe {
-                sayit_mac_browser_login_eval(raw as *mut c_void, script_c.as_ptr(), &mut out_err)
+                sayit_sdk_mac_browser_login_eval(raw as *mut c_void, script_c.as_ptr(), &mut out_err)
             };
             let err_msg = take_mac_string(out_err);
             if ok {
@@ -1788,7 +2024,7 @@ mod macos_impl {
             };
             let mut out_err: *mut c_char = ptr::null_mut();
             let raw_json = unsafe {
-                sayit_mac_browser_login_get_cookies_json(
+                sayit_sdk_mac_browser_login_get_cookies_json(
                     raw as *mut c_void,
                     urls_c.as_ptr(),
                     &mut out_err,
@@ -1812,7 +2048,9 @@ mod macos_impl {
                 return Ok(());
             };
             let mut out_err: *mut c_char = ptr::null_mut();
-            let ok = unsafe { sayit_mac_browser_login_clear_data(raw as *mut c_void, &mut out_err) };
+            let ok = unsafe {
+                sayit_sdk_mac_browser_login_clear_data(raw as *mut c_void, &mut out_err)
+            };
             let err_msg = take_mac_string(out_err);
             if ok {
                 Ok(())
@@ -1828,9 +2066,10 @@ mod macos_impl {
             };
             if let Some(ptr_val) = raw {
                 unsafe {
-                    sayit_mac_browser_login_close(ptr_val as *mut c_void);
+                    sayit_sdk_mac_browser_login_close(ptr_val as *mut c_void);
                 }
             }
+            self.on_closed.fire();
         }
     }
 
@@ -1846,7 +2085,7 @@ mod macos_impl {
             .to_string_lossy()
             .into_owned();
         unsafe {
-            sayit_mac_free_string(ptr);
+            sayit_sdk_mac_free_string(ptr);
         }
         Some(text)
     }
@@ -1872,6 +2111,7 @@ mod unsupported_impl {
                 params.user_agent,
                 params.init_script,
                 params.visible,
+                params.on_closed,
             );
             Err("当前平台暂不支持原生插件浏览器登录".into())
         }
@@ -2139,5 +2379,95 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn on_closed_hook_fires_at_most_once() {
+        use std::sync::atomic::AtomicUsize;
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_cb = Arc::clone(&count);
+        let hook = OnClosedHook::new(Some(Box::new(move || {
+            count_cb.fetch_add(1, Ordering::SeqCst);
+        })));
+
+        let hook_thread = hook.clone();
+        let t = std::thread::spawn(move || {
+            hook_thread.fire();
+            hook_thread.fire();
+        });
+        hook.fire();
+        hook.fire();
+        t.join().unwrap();
+
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn reject_symlink_in_path_blocks_symlink_ancestor_before_create() {
+        let base = temp_test_dir("ancestor-symlink");
+        let real_outside = base.join("outside");
+        std::fs::create_dir_all(&real_outside).unwrap();
+
+        let webviews_link = base.join("plugin-webviews");
+        #[cfg(unix)]
+        let link_created = std::os::unix::fs::symlink(&real_outside, &webviews_link).is_ok();
+        #[cfg(windows)]
+        let link_created = match std::os::windows::fs::symlink_dir(&real_outside, &webviews_link) {
+            Ok(()) => true,
+            Err(err) if err.raw_os_error() == Some(1314) => false,
+            Err(err) => panic!("创建测试符号链接失败：{err}"),
+        };
+        if link_created {
+            let nested_target = webviews_link.join("com.example.plugin");
+            let err = reject_symlink_in_path(&nested_target).unwrap_err();
+            assert!(err.contains("符号链接") || err.contains("重解析点"));
+            assert!(!real_outside.join("com.example.plugin").exists());
+            let _ = std::fs::remove_dir(&webviews_link);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drain_handles_close_even_when_closed_flag_is_already_set() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::sync::mpsc;
+        use windows_impl::{process_drained_commands, StaCommand};
+
+        let closed = AtomicBool::new(true);
+        let (focus_tx, focus_rx) = mpsc::channel();
+        let (eval_tx, eval_rx) = mpsc::channel();
+        let commands = vec![
+            StaCommand::Focus { reply: focus_tx },
+            StaCommand::Close,
+            StaCommand::EvalScript {
+                script: "1+1".into(),
+                reply: eval_tx,
+            },
+        ];
+
+        let close_calls = AtomicUsize::new(0);
+        let active_calls = AtomicUsize::new(0);
+        process_drained_commands(
+            commands,
+            &closed,
+            || {
+                close_calls.fetch_add(1, Ordering::SeqCst);
+            },
+            |_| {
+                active_calls.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+
+        assert_eq!(
+            close_calls.load(Ordering::SeqCst),
+            1,
+            "closed == true 时仍必须执行 Close 以销毁窗口并退出 STA 循环"
+        );
+        assert_eq!(active_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(focus_rx.recv().unwrap().unwrap_err(), CLOSED_WINDOW_ERROR);
+        assert_eq!(eval_rx.recv().unwrap().unwrap_err(), CLOSED_WINDOW_ERROR);
     }
 }

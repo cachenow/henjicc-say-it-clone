@@ -38,11 +38,13 @@ pub const NSH_UPDATER_DISABLED_REASON: &str = crate::nsh_wire::NSH_UPDATER_DISAB
 const OUTPUT_RATE: u32 = 16_000;
 const BAILIAN_CUSTOMIZATION_URL: &str =
     "https://dashscope.aliyuncs.com/api/v1/services/audio/asr/customization";
+const MAX_CUSTOM_BAILIAN_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 static CUSTOM_BAILIAN_HTTP: SharedHttpClient<reqwest::Client> = SharedHttpClient::new(|| {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("百炼自定义实例热词 HTTP 客户端初始化失败")
 });
@@ -415,9 +417,9 @@ pub enum PackageOp {
         #[serde(default)]
         config: serde_json::Map<String, Value>,
         #[serde(default)]
-        secrets: BTreeMap<String, String>,
+        secrets: BTreeMap<String, SecretString>,
         #[serde(default)]
-        browser_session: Option<String>,
+        browser_session: Option<SecretString>,
     },
     ClearAllBrowserData,
 }
@@ -497,8 +499,11 @@ impl From<PackageOp> for crate::nsh_wire::Packages {
                 provider,
                 action,
                 config,
-                secrets,
-                browser_session,
+                secrets: secrets
+                    .into_iter()
+                    .map(|(k, mut v)| (k, std::mem::take(&mut *v.0)))
+                    .collect(),
+                browser_session: browser_session.map(|mut s| std::mem::take(&mut *s.0)),
             },
             PackageOp::ClearAllBrowserData => Self::ClearAllBrowserData,
         }
@@ -640,6 +645,71 @@ impl From<crate::nsh_wire::PackageResult> for PackageResult {
     }
 }
 
+fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn clear_all_plugin_webviews(webviews_root: &Path) -> Result<(), String> {
+    let root_meta = match std::fs::symlink_metadata(webviews_root) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(format!(
+                "读取插件浏览数据根目录信息失败（{}）：{err}",
+                webviews_root.display()
+            ));
+        }
+    };
+    if is_symlink_or_reparse_point(&root_meta) {
+        return Err(format!(
+            "拒绝清理符号链接或重解析点目录：{}",
+            webviews_root.display()
+        ));
+    }
+    if !root_meta.is_dir() {
+        return Err(format!(
+            "插件浏览数据根目录不是有效目录：{}",
+            webviews_root.display()
+        ));
+    }
+    let entries = std::fs::read_dir(webviews_root).map_err(|err| {
+        format!(
+            "读取插件浏览数据根目录失败（{}）：{err}",
+            webviews_root.display()
+        )
+    })?;
+    let mut first_err: Option<String> = None;
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        let Ok(entry_meta) = std::fs::symlink_metadata(&entry_path) else {
+            continue;
+        };
+        if is_symlink_or_reparse_point(&entry_meta) || !entry_meta.is_dir() {
+            continue;
+        }
+        if let Err(err) = crate::browser_login::clear_profile_data(&entry_path) {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
 pub fn packages_run(op: PackageOp) -> Result<PackageResult, String> {
     let mut noop = |_percent: u8, _message: String| {};
     packages_run_with_progress(op, &mut noop)
@@ -655,22 +725,7 @@ pub fn packages_run_with_progress(
         providers::plugin_package::native::run_with_progress(op.into(), Some(on_progress))?;
     if is_clear_all {
         if let Ok(root) = providers::plugin_package::native::home() {
-            let webviews_root = root.join("plugin-webviews");
-            if let Ok(entries) = std::fs::read_dir(&webviews_root) {
-                let mut first_err: Option<String> = None;
-                for entry in entries.flatten() {
-                    if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                        if let Err(err) = crate::browser_login::clear_profile_data(&entry.path()) {
-                            if first_err.is_none() {
-                                first_err = Some(err);
-                            }
-                        }
-                    }
-                }
-                if let Some(err) = first_err {
-                    return Err(err);
-                }
-            }
+            clear_all_plugin_webviews(&root.join("plugin-webviews"))?;
         }
     }
     Ok(result.into())
@@ -682,11 +737,18 @@ pub fn open_browser_login(
     plugin_id: &str,
     digest: &str,
     provider: &str,
+    on_closed: Option<Box<dyn FnOnce() + Send + 'static>>,
 ) -> Result<crate::browser_login::BrowserLoginSession, String> {
     sync_connectors_home();
     let (_spec, browser, webview_dir) =
         providers::plugin_package::native::open_browser_login(plugin_id, digest, provider)?;
-    crate::browser_login::BrowserLoginSession::open(plugin_id, provider, webview_dir, browser)
+    crate::browser_login::BrowserLoginSession::open(
+        plugin_id,
+        provider,
+        webview_dir,
+        browser,
+        on_closed,
+    )
 }
 
 pub fn silent_refresh_browser_session(
@@ -1995,10 +2057,36 @@ pub fn transcribe_file(
     Ok(segments)
 }
 
-enum RealtimeCommand {
-    Audio(Vec<u8>),
-    Finish,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RealtimeLoopAction {
+    Continue,
+    FinishNow,
     Cancel,
+}
+
+/// 当检测到结束信号时，先无阻塞排空音频队列中已入队的帧再触发 finish，
+/// 避免有界音频通道背压满载时丢失 `finish()` 信号或尾帧。
+fn drain_pending_audio_for_finish<E>(
+    rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+    finish_requested: &AtomicBool,
+    cancelled: &crate::cancellation::CancellationFlag,
+    mut on_audio: impl FnMut(Vec<u8>) -> Result<(), E>,
+) -> Result<RealtimeLoopAction, E> {
+    if !finish_requested.load(Ordering::Acquire) {
+        return Ok(RealtimeLoopAction::Continue);
+    }
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(RealtimeLoopAction::Cancel);
+        }
+        match rx.try_recv() {
+            Ok(data) => on_audio(data)?,
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            | Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                return Ok(RealtimeLoopAction::FinishNow);
+            }
+        }
+    }
 }
 
 enum RealtimeOutcome {
@@ -2010,7 +2098,9 @@ enum RealtimeOutcome {
 
 /// 进程内云端实时识别 / 同声传译 / macOS Apple Speech 实时会话。
 pub struct RealtimeSession {
-    tx: tokio::sync::mpsc::Sender<RealtimeCommand>,
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    finish_requested: Arc<AtomicBool>,
+    finish_notify: Arc<tokio::sync::Notify>,
     cancel_flag: CancelFlag,
     finished: AtomicBool,
 }
@@ -2037,9 +2127,13 @@ impl RealtimeSession {
 
         let interpret = req.interpret.clone();
         let prepared = prepare_speech(&mut req)?;
-        let (tx, rx) = tokio::sync::mpsc::channel::<RealtimeCommand>(64);
+        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let finish_requested = Arc::new(AtomicBool::new(false));
+        let finish_notify = Arc::new(tokio::sync::Notify::new());
         let cancel_flag = CancelFlag::new(false);
         let worker_cancel = cancel_flag.inner();
+        let worker_finish_flag = Arc::clone(&finish_requested);
+        let worker_finish_notify = Arc::clone(&finish_notify);
         let (startup_tx, startup_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
         let role = if interpret.is_some() {
@@ -2054,6 +2148,8 @@ impl RealtimeSession {
                 interpret,
                 worker_cancel,
                 rx,
+                worker_finish_flag,
+                worker_finish_notify,
                 startup_tx,
                 &mut on_event,
             ) {
@@ -2069,6 +2165,8 @@ impl RealtimeSession {
 
         Ok(Self {
             tx,
+            finish_requested,
+            finish_notify,
             cancel_flag,
             finished: AtomicBool::new(false),
         })
@@ -2078,15 +2176,26 @@ impl RealtimeSession {
     fn start_apple_speech(
         on_event: impl FnMut(RealtimeEvent) + Send + 'static,
     ) -> Result<Self, String> {
-        let (tx, rx) = tokio::sync::mpsc::channel::<RealtimeCommand>(64);
+        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let finish_requested = Arc::new(AtomicBool::new(false));
+        let finish_notify = Arc::new(tokio::sync::Notify::new());
         let cancel_flag = CancelFlag::new(false);
         let worker_cancel = cancel_flag.inner();
+        let worker_finish_flag = Arc::clone(&finish_requested);
+        let worker_finish_notify = Arc::clone(&finish_notify);
         let (startup_tx, startup_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
         std::thread::Builder::new()
             .name("nsh-apple-speech".into())
             .spawn(move || {
                 let mut on_event = on_event;
-                match run_apple_speech_realtime(rx, worker_cancel, startup_tx, &mut on_event) {
+                match run_apple_speech_realtime(
+                    rx,
+                    worker_finish_flag,
+                    worker_finish_notify,
+                    worker_cancel,
+                    startup_tx,
+                    &mut on_event,
+                ) {
                     RealtimeOutcome::StartupFailed => {}
                     RealtimeOutcome::Done => on_event(RealtimeEvent::Done),
                     RealtimeOutcome::RuntimeError(err) => on_event(RealtimeEvent::Error(err)),
@@ -2100,6 +2209,8 @@ impl RealtimeSession {
 
         Ok(Self {
             tx,
+            finish_requested,
+            finish_notify,
             cancel_flag,
             finished: AtomicBool::new(false),
         })
@@ -2114,32 +2225,28 @@ impl RealtimeSession {
         }
         if tokio::runtime::Handle::try_current().is_ok() {
             self.tx
-                .try_send(RealtimeCommand::Audio(pcm_i16_bytes))
+                .try_send(pcm_i16_bytes)
                 .map_err(|_| "实时识别通道已关闭或背压已满".to_owned())
         } else {
             self.tx
-                .blocking_send(RealtimeCommand::Audio(pcm_i16_bytes))
+                .blocking_send(pcm_i16_bytes)
                 .map_err(|_| "实时识别通道已关闭".to_owned())
         }
     }
 
     pub fn finish(&self) -> Result<(), String> {
         self.finished.store(true, Ordering::Release);
-        if tokio::runtime::Handle::try_current().is_ok() {
-            self.tx
-                .try_send(RealtimeCommand::Finish)
-                .map_err(|_| "实时识别通道已关闭".to_owned())
-        } else {
-            self.tx
-                .blocking_send(RealtimeCommand::Finish)
-                .map_err(|_| "实时识别通道已关闭".to_owned())
+        if self.tx.is_closed() {
+            return Err("实时识别通道已关闭".into());
         }
+        self.finish_requested.store(true, Ordering::Release);
+        self.finish_notify.notify_one();
+        Ok(())
     }
 
     pub fn cancel(&self) {
         self.finished.store(true, Ordering::Release);
         self.cancel_flag.cancel();
-        let _ = self.tx.try_send(RealtimeCommand::Cancel);
     }
 }
 
@@ -2193,11 +2300,14 @@ fn interpret_event(e: &Value, audio: bool) -> Result<Option<InterpretedEvent>, S
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_realtime_js_session(
     prepared: PreparedSpeech,
     interpret: Option<InterpretOptions>,
     cancelled: Arc<crate::cancellation::CancellationFlag>,
-    mut rx: tokio::sync::mpsc::Receiver<RealtimeCommand>,
+    mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    finish_requested: Arc<AtomicBool>,
+    finish_notify: Arc<tokio::sync::Notify>,
     startup_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
     on_event: &mut dyn FnMut(RealtimeEvent),
 ) -> RealtimeOutcome {
@@ -2385,23 +2495,122 @@ fn run_realtime_js_session(
                 last_keepalive = Instant::now();
             }
 
+            if deadline.is_none() && finish_requested.load(Ordering::Acquire) {
+                match drain_pending_audio_for_finish(
+                    &mut rx,
+                    &finish_requested,
+                    &cancelled,
+                    |data| match &runtime {
+                        Session::Builtin(r) => r.realtime_audio(data),
+                        Session::Connector(r) => r.send_capability_audio(data),
+                        Session::Interpreter(r) if ready => r.call_audio(data),
+                        Session::Interpreter(_) => Err("同传尚未就绪".into()),
+                    },
+                )? {
+                    RealtimeLoopAction::FinishNow => {
+                        match &runtime {
+                            Session::Interpreter(r) => {
+                                r.call("realtimeFinish", &json!({}), Duration::from_secs(8))?;
+                            }
+                            Session::Builtin(r) => {
+                                r.realtime_finish()?;
+                            }
+                            Session::Connector(r) => {
+                                r.finish_capability_session(Duration::from_secs(8))?;
+                            }
+                        }
+                        deadline = Some(Instant::now() + Duration::from_secs(8));
+                        continue;
+                    }
+                    RealtimeLoopAction::Cancel => {
+                        let _ = match &runtime {
+                            Session::Builtin(r) => r.realtime_stop(),
+                            Session::Connector(r) => r.close_capability_session(),
+                            Session::Interpreter(r) => r
+                                .call("realtimeStop", &json!({}), Duration::from_secs(2))
+                                .map(|_| ()),
+                        };
+                        return Err("识别已取消".into());
+                    }
+                    RealtimeLoopAction::Continue => {}
+                }
+            }
+
+            enum SelectOutcome {
+                Cancel,
+                Audio(Vec<u8>),
+                ChannelClosed,
+                FinishSignaled,
+                Wake,
+            }
+
             let keepalive_wait = Duration::from_secs(1).saturating_sub(last_keepalive.elapsed());
-            let cmd = crate::async_rt::block_on(async {
+            let outcome = crate::async_rt::block_on(async {
                 let mut keepalive = tokio::time::interval_at(
                     tokio::time::Instant::now() + keepalive_wait,
                     Duration::from_secs(1),
                 );
                 tokio::select! {
-                    _ = cancelled.cancelled() => Some(Some(RealtimeCommand::Cancel)),
-                    input = rx.recv(), if deadline.is_none() => Some(input),
-                    _ = notify.notified() => None,
-                    _ = keepalive.tick(), if deadline.is_none() => None,
-                    _ = tokio::time::sleep(Duration::from_millis(250)), if deadline.is_some() => None,
+                    biased;
+                    _ = cancelled.cancelled() => SelectOutcome::Cancel,
+                    _ = finish_notify.notified(), if deadline.is_none() => SelectOutcome::FinishSignaled,
+                    input = rx.recv(), if deadline.is_none() => match input {
+                        Some(data) => SelectOutcome::Audio(data),
+                        None => SelectOutcome::ChannelClosed,
+                    },
+                    _ = notify.notified() => SelectOutcome::Wake,
+                    _ = keepalive.tick(), if deadline.is_none() => SelectOutcome::Wake,
+                    _ = tokio::time::sleep(Duration::from_millis(250)), if deadline.is_some() => SelectOutcome::Wake,
                 }
             });
 
-            match cmd {
-                Some(Some(RealtimeCommand::Finish)) => {
+            match outcome {
+                SelectOutcome::FinishSignaled => {
+                    match drain_pending_audio_for_finish(
+                        &mut rx,
+                        &finish_requested,
+                        &cancelled,
+                        |data| match &runtime {
+                            Session::Builtin(r) => r.realtime_audio(data),
+                            Session::Connector(r) => r.send_capability_audio(data),
+                            Session::Interpreter(r) if ready => r.call_audio(data),
+                            Session::Interpreter(_) => Err("同传尚未就绪".into()),
+                        },
+                    )? {
+                        RealtimeLoopAction::FinishNow => {
+                            match &runtime {
+                                Session::Interpreter(r) => {
+                                    r.call("realtimeFinish", &json!({}), Duration::from_secs(8))?;
+                                }
+                                Session::Builtin(r) => {
+                                    r.realtime_finish()?;
+                                }
+                                Session::Connector(r) => {
+                                    r.finish_capability_session(Duration::from_secs(8))?;
+                                }
+                            }
+                            deadline = Some(Instant::now() + Duration::from_secs(8));
+                        }
+                        RealtimeLoopAction::Cancel => {
+                            let _ = match &runtime {
+                                Session::Builtin(r) => r.realtime_stop(),
+                                Session::Connector(r) => r.close_capability_session(),
+                                Session::Interpreter(r) => r
+                                    .call("realtimeStop", &json!({}), Duration::from_secs(2))
+                                    .map(|_| ()),
+                            };
+                            return Err("识别已取消".into());
+                        }
+                        RealtimeLoopAction::Continue => {}
+                    }
+                }
+                SelectOutcome::Audio(data) => match &runtime {
+                    Session::Builtin(r) => r.realtime_audio(data)?,
+                    Session::Connector(r) => r.send_capability_audio(data)?,
+                    Session::Interpreter(r) if ready => r.call_audio(data)?,
+                    Session::Interpreter(_) => return Err("同传尚未就绪".into()),
+                },
+                SelectOutcome::ChannelClosed if finish_requested.load(Ordering::Acquire) => {
                     match &runtime {
                         Session::Interpreter(r) => {
                             r.call("realtimeFinish", &json!({}), Duration::from_secs(8))?;
@@ -2415,13 +2624,7 @@ fn run_realtime_js_session(
                     }
                     deadline = Some(Instant::now() + Duration::from_secs(8));
                 }
-                Some(Some(RealtimeCommand::Audio(data))) => match &runtime {
-                    Session::Builtin(r) => r.realtime_audio(data)?,
-                    Session::Connector(r) => r.send_capability_audio(data)?,
-                    Session::Interpreter(r) if ready => r.call_audio(data)?,
-                    Session::Interpreter(_) => return Err("同传尚未就绪".into()),
-                },
-                Some(Some(RealtimeCommand::Cancel)) | Some(None) => {
+                SelectOutcome::Cancel | SelectOutcome::ChannelClosed => {
                     let _ = match &runtime {
                         Session::Builtin(r) => r.realtime_stop(),
                         Session::Connector(r) => r.close_capability_session(),
@@ -2431,7 +2634,7 @@ fn run_realtime_js_session(
                     };
                     return Err("识别已取消".into());
                 }
-                None => {}
+                SelectOutcome::Wake => {}
             }
         }
     })();
@@ -2444,7 +2647,9 @@ fn run_realtime_js_session(
 
 #[cfg(target_os = "macos")]
 fn run_apple_speech_realtime(
-    mut rx: tokio::sync::mpsc::Receiver<RealtimeCommand>,
+    mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    finish_requested: Arc<AtomicBool>,
+    finish_notify: Arc<tokio::sync::Notify>,
     cancelled: Arc<crate::cancellation::CancellationFlag>,
     startup_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
     on_event: &mut dyn FnMut(RealtimeEvent),
@@ -2581,10 +2786,46 @@ fn run_apple_speech_realtime(
 
         let mut opened = false;
         let res: Result<(), String> = loop {
+            if opened && writer.is_some() && finish_requested.load(Ordering::Acquire) {
+                let mut pending = Vec::new();
+                while let Ok(bytes) = rx.try_recv() {
+                    if !bytes.is_empty() {
+                        pending.push(bytes);
+                    }
+                }
+                let mut write_err = None;
+                for bytes in pending {
+                    if cancelled.load(Ordering::Acquire) {
+                        write_err = Some("识别已取消".to_owned());
+                        break;
+                    }
+                    let mut f32_bytes = Vec::with_capacity(bytes.len() * 2);
+                    for chunk in bytes.chunks_exact(2) {
+                        let sample = i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0;
+                        f32_bytes.extend_from_slice(&sample.to_le_bytes());
+                    }
+                    if let Some(w) = writer.as_mut() {
+                        if let Err(e) = w.write_all(&f32_bytes).await {
+                            write_err = Some(format!("发送音频到 Apple 本地识别失败：{e}"));
+                            break;
+                        }
+                    }
+                }
+                if let Some(err) = write_err {
+                    break Err(err);
+                }
+                if let Some(mut w) = writer.take() {
+                    let _ = w.shutdown().await;
+                }
+            }
             tokio::select! {
+                biased;
                 _ = cancelled.cancelled() => break Err("识别已取消".into()),
+                _ = finish_notify.notified(), if opened && writer.is_some() => {
+                    continue;
+                }
                 frame = rx.recv(), if opened && writer.is_some() => match frame {
-                    Some(RealtimeCommand::Audio(bytes)) if !bytes.is_empty() => {
+                    Some(bytes) if !bytes.is_empty() => {
                         let mut f32_bytes = Vec::with_capacity(bytes.len() * 2);
                         for chunk in bytes.chunks_exact(2) {
                             let sample = i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0;
@@ -2596,13 +2837,12 @@ fn run_apple_speech_realtime(
                             }
                         }
                     }
-                    Some(RealtimeCommand::Finish) | None => {
+                    Some(_) => {}
+                    None => {
                         if let Some(mut w) = writer.take() {
                             let _ = w.shutdown().await;
                         }
                     }
-                    Some(RealtimeCommand::Cancel) => break Err("识别已取消".into()),
-                    _ => {}
                 },
                 line = lines.next_line() => match line {
                     Ok(Some(raw)) => {
@@ -2865,10 +3105,78 @@ trait VocabularyApi {
     ) -> impl std::future::Future<Output = Result<Vec<HotwordEntry>, String>>;
 }
 
+fn sanitize_bailian_workspace_id(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("阿里云百炼业务空间 ID（workspaceId）不能包含控制字符".into());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    http::HeaderValue::from_str(trimmed)
+        .map_err(|_| "阿里云百炼业务空间 ID（workspaceId）包含非法请求头字符".to_owned())?;
+    Ok(Some(trimmed.to_owned()))
+}
+
+async fn race_customization_cancel<T>(
+    cancel: &CancelFlag,
+    fut: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    if cancel.is_cancelled() {
+        return Err("已取消热词同步".into());
+    }
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err("已取消热词同步".into()),
+        res = fut => res,
+    }
+}
+
+async fn read_response_text_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    cancel: &CancelFlag,
+) -> Result<String, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!("热词接口响应体超过 {max_bytes} 字节上限"));
+        }
+    }
+    let mut buf = Vec::new();
+    loop {
+        if cancel.is_cancelled() {
+            return Err("已取消热词同步".into());
+        }
+        let next = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("已取消热词同步".into()),
+            chunk = resp.chunk() => chunk,
+        }
+        .map_err(|e| {
+            format!(
+                "读取热词接口响应失败：{}",
+                providers::shared_http::format_error_chain(&e)
+            )
+        })?;
+        let Some(bytes) = next else {
+            break;
+        };
+        if buf.len().saturating_add(bytes.len()) > max_bytes {
+            return Err(format!("热词接口响应体超过 {max_bytes} 字节上限"));
+        }
+        buf.extend_from_slice(&bytes);
+    }
+    String::from_utf8(buf).map_err(|e| format!("热词接口响应不是有效 UTF-8：{e}"))
+}
+
 struct BailianVocabApi<'a> {
     key: &'a str,
     workspace_id: Option<String>,
     custom_url: Option<String>,
+    cancel: CancelFlag,
 }
 
 impl<'a> BailianVocabApi<'a> {
@@ -2877,6 +3185,10 @@ impl<'a> BailianVocabApi<'a> {
     }
 
     async fn post_custom(&self, body: Value) -> Result<Value, String> {
+        if self.cancel.is_cancelled() {
+            return Err("已取消热词同步".into());
+        }
+        let workspace_id = sanitize_bailian_workspace_id(self.workspace_id.as_deref())?;
         let url = self
             .custom_url
             .as_deref()
@@ -2886,22 +3198,24 @@ impl<'a> BailianVocabApi<'a> {
             .post(url)
             .header("Authorization", format!("Bearer {}", self.key.trim()))
             .header("Content-Type", "application/json");
-        if let Some(ws) = self.workspace_id.as_deref() {
+        if let Some(ws) = workspace_id.as_deref() {
             req = req.header("X-DashScope-WorkSpace", ws);
         }
-        let resp = req.json(&body).send().await.map_err(|e| {
+        let resp = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Err("已取消热词同步".into()),
+            res = req.json(&body).send() => res,
+        }
+        .map_err(|e| {
             format!(
                 "请求热词接口失败：{}",
                 providers::shared_http::format_error_chain(&e)
             )
         })?;
         let status = resp.status();
-        let text = resp.text().await.map_err(|e| {
-            format!(
-                "读取热词接口响应失败：{}",
-                providers::shared_http::format_error_chain(&e)
-            )
-        })?;
+        let text =
+            read_response_text_capped(resp, MAX_CUSTOM_BAILIAN_RESPONSE_BYTES, &self.cancel)
+                .await?;
         let value: Value = serde_json::from_str(&text)
             .map_err(|e| format!("热词接口响应解析失败：{e}"))?;
         if !status.is_success() {
@@ -2923,9 +3237,15 @@ impl VocabularyApi for BailianVocabApi<'_> {
         prefix: &str,
         words: &[HotwordEntry],
     ) -> Result<String, String> {
+        if self.cancel.is_cancelled() {
+            return Err("已取消热词同步".into());
+        }
         if self.uses_standard_endpoint() {
-            return providers::alibabacloud::create_vocabulary(self.key, model, prefix, words)
-                .await;
+            return race_customization_cancel(
+                &self.cancel,
+                providers::alibabacloud::create_vocabulary(self.key, model, prefix, words),
+            )
+            .await;
         }
         let value = self
             .post_custom(json!({
@@ -2946,8 +3266,15 @@ impl VocabularyApi for BailianVocabApi<'_> {
     }
 
     async fn update(&self, id: &str, words: &[HotwordEntry]) -> Result<(), String> {
+        if self.cancel.is_cancelled() {
+            return Err("已取消热词同步".into());
+        }
         if self.uses_standard_endpoint() {
-            return providers::alibabacloud::update_vocabulary(self.key, id, words).await;
+            return race_customization_cancel(
+                &self.cancel,
+                providers::alibabacloud::update_vocabulary(self.key, id, words),
+            )
+            .await;
         }
         self.post_custom(json!({
             "model": "speech-biasing",
@@ -2962,8 +3289,15 @@ impl VocabularyApi for BailianVocabApi<'_> {
     }
 
     async fn delete(&self, id: &str) -> Result<(), String> {
+        if self.cancel.is_cancelled() {
+            return Err("已取消热词同步".into());
+        }
         if self.uses_standard_endpoint() {
-            return providers::alibabacloud::delete_vocabulary(self.key, id).await;
+            return race_customization_cancel(
+                &self.cancel,
+                providers::alibabacloud::delete_vocabulary(self.key, id),
+            )
+            .await;
         }
         self.post_custom(json!({
             "model": "speech-biasing",
@@ -2977,9 +3311,15 @@ impl VocabularyApi for BailianVocabApi<'_> {
     }
 
     async fn list(&self, prefix: &str, only_ok: bool) -> Result<Vec<String>, String> {
+        if self.cancel.is_cancelled() {
+            return Err("已取消热词同步".into());
+        }
         if self.uses_standard_endpoint() {
-            return providers::alibabacloud::list_vocabulary_all_pages(self.key, prefix, only_ok)
-                .await;
+            return race_customization_cancel(
+                &self.cancel,
+                providers::alibabacloud::list_vocabulary_all_pages(self.key, prefix, only_ok),
+            )
+            .await;
         }
         #[derive(Deserialize)]
         struct Summary {
@@ -2993,6 +3333,9 @@ impl VocabularyApi for BailianVocabApi<'_> {
         let mut summaries = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for page_index in 0..MAX_PAGES {
+            if self.cancel.is_cancelled() {
+                return Err("已取消热词同步".into());
+            }
             let value = self
                 .post_custom(json!({
                     "model": "speech-biasing",
@@ -3030,8 +3373,15 @@ impl VocabularyApi for BailianVocabApi<'_> {
     }
 
     async fn query(&self, id: &str) -> Result<Vec<HotwordEntry>, String> {
+        if self.cancel.is_cancelled() {
+            return Err("已取消热词同步".into());
+        }
         if self.uses_standard_endpoint() {
-            return providers::alibabacloud::query_vocabulary(self.key, id).await;
+            return race_customization_cancel(
+                &self.cancel,
+                providers::alibabacloud::query_vocabulary(self.key, id),
+            )
+            .await;
         }
         let value = self
             .post_custom(json!({
@@ -3115,7 +3465,11 @@ async fn clear_bailian_vocabularies<A: VocabularyApi>(
     existing_ids: BTreeMap<String, String>,
     ok_message: &str,
     err_prefix: &str,
-) -> CustomizationResult {
+    cancel: &CancelFlag,
+) -> Result<CustomizationResult, String> {
+    if cancel.is_cancelled() {
+        return Err("已取消热词同步".into());
+    }
     let mut remaining = BTreeMap::new();
     let mut failures = Vec::new();
     let mut detached_foreign = 0usize;
@@ -3129,6 +3483,9 @@ async fn clear_bailian_vocabularies<A: VocabularyApi>(
     }
 
     for &(target_model, prefix) in targets {
+        if cancel.is_cancelled() {
+            return Err("已取消热词同步".into());
+        }
         let local_id = existing_ids
             .get(target_model)
             .map(|v| v.trim().to_owned())
@@ -3140,6 +3497,9 @@ async fn clear_bailian_vocabularies<A: VocabularyApi>(
                 .filter(|id| is_vocab_id_for_targets(targets, target_model, id))
                 .collect::<Vec<_>>(),
             Err(err) => {
+                if cancel.is_cancelled() {
+                    return Err("已取消热词同步".into());
+                }
                 if let Some(id) = local_id {
                     remaining.insert(target_model.to_owned(), id);
                 }
@@ -3150,9 +3510,15 @@ async fn clear_bailian_vocabularies<A: VocabularyApi>(
 
         let mut model_failed = None;
         for id in cloud_ids {
+            if cancel.is_cancelled() {
+                return Err("已取消热词同步".into());
+            }
             match api.delete(&id).await {
                 Ok(()) => deleted_cloud += 1,
                 Err(err) => {
+                    if cancel.is_cancelled() {
+                        return Err("已取消热词同步".into());
+                    }
                     if model_failed.is_none() {
                         model_failed = Some(id.clone());
                     }
@@ -3173,19 +3539,19 @@ async fn clear_bailian_vocabularies<A: VocabularyApi>(
         } else {
             ok_message.into()
         };
-        CustomizationResult {
+        Ok(CustomizationResult {
             ok: true,
             vocabulary_ids: remaining,
             hotwords: None,
             message,
-        }
+        })
     } else {
-        CustomizationResult {
+        Ok(CustomizationResult {
             ok: false,
             vocabulary_ids: remaining,
             hotwords: None,
             message: format!("{err_prefix}：{}", failures.join("；")),
-        }
+        })
     }
 }
 
@@ -3194,7 +3560,11 @@ async fn execute_bailian_customization<A: VocabularyApi>(
     targets: &[(&str, &str)],
     is_beta: bool,
     op: CustomizationOp,
+    cancel: &CancelFlag,
 ) -> Result<CustomizationResult, String> {
+    if cancel.is_cancelled() {
+        return Err("已取消热词同步".into());
+    }
     match op {
         CustomizationOp::Push {
             hotwords,
@@ -3208,20 +3578,24 @@ async fn execute_bailian_customization<A: VocabularyApi>(
                 context_template: String::new(),
             });
             if prefs.hotwords.is_empty() {
-                return Ok(clear_bailian_vocabularies(
+                return clear_bailian_vocabularies(
                     api,
                     targets,
                     is_beta,
                     existing_ids,
                     "热词已清空，云端词表同步清除",
                     "部分云端词表清除失败",
+                    cancel,
                 )
-                .await);
+                .await;
             }
 
             let mut vocabulary_ids = BTreeMap::new();
             let mut failures = Vec::new();
             for &(target_model, prefix) in targets {
+                if cancel.is_cancelled() {
+                    return Err("已取消热词同步".into());
+                }
                 let local_id = existing_ids
                     .get(target_model)
                     .map(|v| v.trim().to_owned())
@@ -3233,6 +3607,9 @@ async fn execute_bailian_customization<A: VocabularyApi>(
                         .filter(|id| is_vocab_id_for_targets(targets, target_model, id))
                         .collect::<Vec<_>>(),
                     Err(err) => {
+                        if cancel.is_cancelled() {
+                            return Err("已取消热词同步".into());
+                        }
                         if let Some(id) = local_id {
                             vocabulary_ids.insert(target_model.to_owned(), id);
                         }
@@ -3240,6 +3617,10 @@ async fn execute_bailian_customization<A: VocabularyApi>(
                         continue;
                     }
                 };
+
+                if cancel.is_cancelled() {
+                    return Err("已取消热词同步".into());
+                }
 
                 let chosen_existing = local_id
                     .as_deref()
@@ -3251,6 +3632,9 @@ async fn execute_bailian_customization<A: VocabularyApi>(
                     match api.update(&target_id, &prefs.hotwords).await {
                         Ok(()) => Ok(target_id),
                         Err(err) => {
+                            if cancel.is_cancelled() {
+                                return Err("已取消热词同步".into());
+                            }
                             vocabulary_ids.insert(target_model.to_owned(), target_id);
                             Err(err)
                         }
@@ -3265,7 +3649,12 @@ async fn execute_bailian_customization<A: VocabularyApi>(
                         Ok(created_id) => Err(format!(
                             "服务端返回的词表 ID「{created_id}」不符合命名空间（{prefix}），已拒绝绑定"
                         )),
-                        Err(err) => Err(err),
+                        Err(err) => {
+                            if cancel.is_cancelled() {
+                                return Err("已取消热词同步".into());
+                            }
+                            Err(err)
+                        }
                     }
                 };
 
@@ -3304,6 +3693,9 @@ async fn execute_bailian_customization<A: VocabularyApi>(
             let mut list_ok = false;
             let mut found_any_id = false;
             for &(target_model, prefix) in targets {
+                if cancel.is_cancelled() {
+                    return Err("已取消热词同步".into());
+                }
                 let ids = match api.list(prefix, true).await {
                     Ok(ids) => {
                         list_ok = true;
@@ -3312,6 +3704,9 @@ async fn execute_bailian_customization<A: VocabularyApi>(
                             .collect::<Vec<_>>()
                     }
                     Err(err) => {
+                        if cancel.is_cancelled() {
+                            return Err("已取消热词同步".into());
+                        }
                         if list_err.is_none() {
                             list_err = Some(err);
                         }
@@ -3323,9 +3718,17 @@ async fn execute_bailian_customization<A: VocabularyApi>(
                 };
                 found_any_id = true;
                 if hotwords.is_none() {
+                    if cancel.is_cancelled() {
+                        return Err("已取消热词同步".into());
+                    }
                     match api.query(&vocab_id).await {
                         Ok(content) => hotwords = Some(content),
-                        Err(err) => query_err = Some(err),
+                        Err(err) => {
+                            if cancel.is_cancelled() {
+                                return Err("已取消热词同步".into());
+                            }
+                            query_err = Some(err);
+                        }
                     }
                 }
                 vocabulary_ids.insert(target_model.to_owned(), vocab_id);
@@ -3362,19 +3765,26 @@ async fn execute_bailian_customization<A: VocabularyApi>(
                 message: "获取热词完成".into(),
             })
         }
-        CustomizationOp::Clear { existing_ids } => Ok(clear_bailian_vocabularies(
+        CustomizationOp::Clear { existing_ids } => clear_bailian_vocabularies(
             api,
             targets,
             is_beta,
             existing_ids,
             "云端词表已清除",
             "清除云端词表失败",
+            cancel,
         )
-        .await),
+        .await,
     }
 }
 
-pub fn sync_customization(req: CustomizationRequest) -> Result<CustomizationResult, String> {
+pub fn sync_customization(
+    req: CustomizationRequest,
+    cancel: CancelFlag,
+) -> Result<CustomizationResult, String> {
+    if cancel.is_cancelled() {
+        return Err("已取消热词同步".into());
+    }
     let targets = vocabulary_targets_for_product(&req.product_id)?;
     let is_beta = req.product_id.trim() == PRODUCT_ID_NSH_BETA;
     let key = req.key.into_zeroizing();
@@ -3405,6 +3815,9 @@ pub fn sync_customization(req: CustomizationRequest) -> Result<CustomizationResu
             providers::capabilities::customization_for_with_plugin(&profile, Some(bound_spec), keys)
                 .map_err(|e| e.to_string())?;
         return crate::async_rt::block_on(async {
+            if cancel.is_cancelled() {
+                return Err("已取消热词同步".into());
+            }
             match req.op {
                 CustomizationOp::Push { hotwords, .. } => {
                     let prefs = customization::normalize(&CustomizationPrefs {
@@ -3415,7 +3828,7 @@ pub fn sync_customization(req: CustomizationRequest) -> Result<CustomizationResu
                         context_template: String::new(),
                     });
                     if prefs.hotwords.is_empty() {
-                        provider.clear_hotwords().await?;
+                        race_customization_cancel(&cancel, provider.clear_hotwords()).await?;
                         Ok(CustomizationResult {
                             ok: true,
                             vocabulary_ids: Default::default(),
@@ -3424,7 +3837,8 @@ pub fn sync_customization(req: CustomizationRequest) -> Result<CustomizationResu
                         })
                     } else {
                         let count = prefs.hotwords.len();
-                        provider.set_hotwords(&prefs.hotwords).await?;
+                        race_customization_cancel(&cancel, provider.set_hotwords(&prefs.hotwords))
+                            .await?;
                         Ok(CustomizationResult {
                             ok: true,
                             vocabulary_ids: Default::default(),
@@ -3434,7 +3848,8 @@ pub fn sync_customization(req: CustomizationRequest) -> Result<CustomizationResu
                     }
                 }
                 CustomizationOp::Pull => {
-                    let entries = provider.get_hotwords().await?;
+                    let entries =
+                        race_customization_cancel(&cancel, provider.get_hotwords()).await?;
                     let normalized = customization::normalize(&CustomizationPrefs {
                         hotwords: entries,
                         context_template: String::new(),
@@ -3452,7 +3867,7 @@ pub fn sync_customization(req: CustomizationRequest) -> Result<CustomizationResu
                     })
                 }
                 CustomizationOp::Clear { .. } => {
-                    provider.clear_hotwords().await?;
+                    race_customization_cancel(&cancel, provider.clear_hotwords()).await?;
                     Ok(CustomizationResult {
                         ok: true,
                         vocabulary_ids: Default::default(),
@@ -3470,20 +3885,25 @@ pub fn sync_customization(req: CustomizationRequest) -> Result<CustomizationResu
     if key.trim().is_empty() {
         return Err("请先配置阿里云百炼 API Key".into());
     }
-    let workspace_id = req
-        .provider_config
-        .get("workspaceId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let workspace_id = sanitize_bailian_workspace_id(
+        req.provider_config
+            .get("workspaceId")
+            .and_then(Value::as_str),
+    )?;
     let custom_url = resolve_bailian_custom_url(&req.provider_config)?;
     let api = BailianVocabApi {
         key: &key,
         workspace_id,
         custom_url,
+        cancel: cancel.clone(),
     };
-    crate::async_rt::block_on(execute_bailian_customization(&api, targets, is_beta, req.op))
+    crate::async_rt::block_on(execute_bailian_customization(
+        &api,
+        targets,
+        is_beta,
+        req.op,
+        &cancel,
+    ))
 }
 
 // ---------- 插件云端 OCR ----------
@@ -4225,4 +4645,135 @@ pub fn updater_install(
         size_bytes,
         sha256,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bailian_workspace_id_rejects_control_chars_and_trims_valid_value() {
+        assert_eq!(sanitize_bailian_workspace_id(None).unwrap(), None);
+        assert_eq!(sanitize_bailian_workspace_id(Some("   ")).unwrap(), None);
+        assert_eq!(
+            sanitize_bailian_workspace_id(Some("  ws-prod-01  ")).unwrap(),
+            Some("ws-prod-01".to_owned())
+        );
+        for bad in [
+            "ws-bad\r\nX-Injected: 1",
+            "ws-bad\n",
+            "ws-bad\r",
+            "ws-bad\t1",
+            "ws-bad\x00",
+            "ws-bad\x7f",
+        ] {
+            assert!(
+                sanitize_bailian_workspace_id(Some(bad)).is_err(),
+                "expected control-char workspaceId to be rejected: {bad:?}"
+            );
+        }
+
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("workspaceId".into(), json!("ws-bad\r\nX-Injected: 1"));
+        let err = sync_customization(
+            CustomizationRequest {
+                product_id: PRODUCT_ID_NSH_BETA.into(),
+                provider: "bailian".into(),
+                key: SecretString::from("sk-example"),
+                extension: None,
+                extra_secrets: Default::default(),
+                browser_session: None,
+                provider_config: cfg,
+                op: CustomizationOp::Pull,
+            },
+            CancelFlag::new(false),
+        )
+        .unwrap_err();
+        assert!(err.contains("控制字符"), "unexpected error: {err}");
+
+        let cancel_err = sync_customization(
+            CustomizationRequest {
+                product_id: PRODUCT_ID_NSH_BETA.into(),
+                provider: "bailian".into(),
+                key: SecretString::from("sk-example"),
+                extension: None,
+                extra_secrets: Default::default(),
+                browser_session: None,
+                provider_config: Default::default(),
+                op: CustomizationOp::Pull,
+            },
+            CancelFlag::new(true),
+        )
+        .unwrap_err();
+        assert!(cancel_err.contains("已取消"), "unexpected error: {cancel_err}");
+    }
+
+    #[test]
+    fn realtime_session_finish_succeeds_and_drains_when_audio_queue_is_full() {
+        crate::async_rt::block_on(async {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+            let finish_requested = Arc::new(AtomicBool::new(false));
+            let finish_notify = Arc::new(tokio::sync::Notify::new());
+            let cancel_flag = CancelFlag::new(false);
+            let session = RealtimeSession {
+                tx,
+                finish_requested: Arc::clone(&finish_requested),
+                finish_notify: Arc::clone(&finish_notify),
+                cancel_flag: cancel_flag.clone(),
+                finished: AtomicBool::new(false),
+            };
+
+            for i in 0..64u8 {
+                session
+                    .send_audio(vec![i, 0])
+                    .expect("填满 64 槽音频队列应成功");
+            }
+            assert!(
+                session.send_audio(vec![99, 0]).is_err(),
+                "第 65 帧在队列满载时应返回背压错误"
+            );
+
+            // 即使在 Tokio 线程且 64 槽音频队列全满时，finish() 也绝不能丢信号。
+            session
+                .finish()
+                .expect("满载音频队列上的 finish() 必须成功投递");
+            tokio::time::timeout(Duration::from_secs(1), finish_notify.notified())
+                .await
+                .expect("finish_notify 必须立即唤醒工作循环");
+
+            let mut drained = Vec::new();
+            let action = drain_pending_audio_for_finish(
+                &mut rx,
+                &finish_requested,
+                &cancel_flag.inner(),
+                |frame| {
+                    drained.push(frame[0]);
+                    Ok::<(), String>(())
+                },
+            )
+            .unwrap();
+            assert_eq!(action, RealtimeLoopAction::FinishNow);
+            assert_eq!(drained, (0..64u8).collect::<Vec<_>>());
+
+            drop(rx);
+            assert!(
+                session.finish().is_err(),
+                "工作线程关闭通道后 finish() 应返回通道已关闭错误"
+            );
+        });
+    }
+
+    #[test]
+    fn clear_all_plugin_webviews_handles_missing_and_rejects_non_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "sayit-webviews-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(clear_all_plugin_webviews(&dir.join("plugin-webviews")).is_ok());
+        let file = dir.join("plugin-webviews");
+        std::fs::write(&file, b"not-a-dir").unwrap();
+        assert!(clear_all_plugin_webviews(&file).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

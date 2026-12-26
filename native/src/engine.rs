@@ -841,53 +841,92 @@ impl Preferences {
             .unwrap_or(self.selection.local_polish)
     }
 }
-fn llm_model(p: &Preferences, model: Polish) -> Result<(PathBuf, Model), String> {
-    Package::Text(model).ensure_enabled(p)?;
-    installed_llm(p, model)
+static MODEL_PATH_SPECS: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<PathBuf, sayit_sdk_host::providers::plugin::LocalModelSpec>>,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+const LEGACY_POLISH_4B_FILE: &str = "sayit-polish-4b-intent-Q4_K_M.gguf";
+const LEGACY_POLISH_4B_SIZE: u64 = 2_708_804_000;
+
+fn remember_model_spec(file: &Path, spec: &sayit_sdk_host::providers::plugin::LocalModelSpec) {
+    if let Ok(mut map) = MODEL_PATH_SPECS.lock() {
+        map.insert(file.to_path_buf(), spec.clone());
+    }
 }
 
-fn llm_model_for_task(p: &Preferences, task: Option<Task>) -> Result<(PathBuf, Model), String> {
-    if let Some(extra_id) = p.extra_local_polish_for(task) {
-        let Some(extra) = crate::packs::find_installed_extra_pack(extra_id)
-            .filter(|e| e.kind() == crate::packs::ExtraPackKind::Polish)
-        else {
-            return Err("已选择的扩展本地整理模型未安装或不可用，请在本地模型页重新选择".into());
-        };
-        extra.ensure_enabled(p)?;
-        let file = extra.model_file()?;
-        let kind = if extra.is_legacy_polish() {
-            Model::Legacy
-        } else {
-            Model::Current
-        };
-        return Ok((file, kind));
-    }
-    llm_model(p, p.local_model(task))
+fn spec_model_file(spec: &sayit_sdk_host::providers::plugin::LocalModelSpec) -> Result<PathBuf, String> {
+    let rel = spec
+        .params
+        .get("model")
+        .and_then(Value::as_str)
+        .ok_or("缺少整理模型参数")?;
+    let safe = crate::packs::safe_model_file_path(rel).ok_or("整理模型参数不是包内相对路径")?;
+    Ok(spec.model_dir.join(safe))
 }
 
-fn llm_model_for_subtitle(p: &Preferences) -> Result<(PathBuf, Model), String> {
-    if let Some(extra_id) = p.selection.extra_local_polish_for("字幕翻译") {
-        let Some(extra) = crate::packs::find_installed_extra_pack(extra_id)
-            .filter(|e| e.kind() == crate::packs::ExtraPackKind::Polish)
-        else {
-            return Err("已选择的扩展本地整理模型未安装或不可用，请在本地模型页重新选择".into());
-        };
-        extra.ensure_enabled(p)?;
-        let file = extra.model_file()?;
-        let kind = if extra.is_legacy_polish() {
-            Model::Legacy
-        } else {
-            Model::Current
-        };
-        return Ok((file, kind));
+fn spec_from_manifest_and_dir(
+    manifest: &crate::packs::Manifest,
+    dir: PathBuf,
+    fallback_provider_id: &str,
+    legacy_4b: bool,
+) -> sayit_sdk_host::providers::plugin::LocalModelSpec {
+    let provider_id = manifest
+        .provider
+        .as_ref()
+        .map(|p| p.id.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_provider_id)
+        .to_owned();
+    let engine = if manifest.data.engine.trim().is_empty() {
+        sayit_sdk_host::local_llm::ENGINE.to_owned()
+    } else {
+        manifest.data.engine.clone()
+    };
+    let files = if legacy_4b {
+        vec![sayit_sdk_host::providers::plugin::ModelPackFileManifest {
+            path: LEGACY_POLISH_4B_FILE.into(),
+            sha256: String::new(),
+            size_bytes: LEGACY_POLISH_4B_SIZE,
+            download: None,
+        }]
+    } else {
+        manifest
+            .data
+            .files
+            .iter()
+            .map(|e| sayit_sdk_host::providers::plugin::ModelPackFileManifest {
+                path: e.path.clone(),
+                sha256: String::new(),
+                size_bytes: e.size_bytes,
+                download: None,
+            })
+            .collect()
+    };
+    let params = if legacy_4b {
+        json!({
+            "model": LEGACY_POLISH_4B_FILE,
+            "intentTags": false,
+            "adaptiveThink": false,
+            "multiTask": false,
+        })
+    } else {
+        manifest.data.params.clone()
+    };
+    sayit_sdk_host::providers::plugin::LocalModelSpec {
+        manifest_version: manifest.version.clone(),
+        plugin_id: manifest.id.clone(),
+        provider_id,
+        engine,
+        model_dir: dir,
+        files,
+        params,
     }
-    if p.selection.shared_translation {
-        return llm_model_for_task(p, Some(Task::Translate));
-    }
-    llm_model(p, p.subtitle_model())
 }
 
-fn installed_llm(p: &Preferences, model: Polish) -> Result<(PathBuf, Model), String> {
+fn installed_llm_spec(
+    p: &Preferences,
+    model: Polish,
+) -> Result<(sayit_sdk_host::providers::plugin::LocalModelSpec, PathBuf, Model), String> {
     let pack = Package::Text(model);
     let dir = pack.dir(p);
     if crate::packs::is_dir_marked_corrupt(&dir) {
@@ -904,28 +943,261 @@ fn installed_llm(p: &Preferences, model: Polish) -> Result<(PathBuf, Model), Str
         .iter()
         .find(|e| e.path == current)
         .map(|e| e.size_bytes);
+    let fallback_provider = format!("local-polish-{}", model.key());
     if file.exists() {
         let size = file.metadata().map_err(|e| e.to_string())?.len();
         if Some(size) != expected {
             return Err("整理模型大小与清单不一致".into());
         }
-        return Ok((file, Model::Current));
+        let spec = spec_from_manifest_and_dir(&manifest, dir, &fallback_provider, false);
+        remember_model_spec(&file, &spec);
+        return Ok((spec, file, Model::Current));
     }
-    let legacy = dir.join("sayit-polish-4b-intent-Q4_K_M.gguf");
-    if model == Polish::Balanced && legacy.metadata().is_ok_and(|m| m.len() == 2_708_804_000) {
-        return Ok((legacy, Model::Legacy));
+    let legacy = dir.join(LEGACY_POLISH_4B_FILE);
+    if model == Polish::Balanced
+        && legacy
+            .metadata()
+            .is_ok_and(|m| m.len() == LEGACY_POLISH_4B_SIZE)
+    {
+        let spec = spec_from_manifest_and_dir(&manifest, dir, &fallback_provider, true);
+        remember_model_spec(&legacy, &spec);
+        return Ok((spec, legacy, Model::Legacy));
     }
     Err(format!("未找到 {}，请在本地模型页下载", model.label()))
 }
 
+fn extra_pack_llm_spec(
+    extra: &crate::packs::ExtraPack,
+) -> Result<(sayit_sdk_host::providers::plugin::LocalModelSpec, PathBuf, Model), String> {
+    let file = extra.model_file()?;
+    let spec = spec_from_manifest_and_dir(
+        &extra.manifest,
+        extra.dir.clone(),
+        &extra.manifest.id,
+        false,
+    );
+    remember_model_spec(&file, &spec);
+    let kind = if extra.is_legacy_polish() {
+        Model::Legacy
+    } else {
+        Model::Current
+    };
+    Ok((spec, file, kind))
+}
+
+/// 将内置本地整理模型配置解析为规范 `sayit_sdk_host::providers::plugin::LocalModelSpec`
+///（兼容旧版 `sayit-polish-4b-intent-Q4_K_M.gguf` 权重文件）。
+pub(crate) fn local_llm_spec_for(
+    p: &Preferences,
+    override_model: Option<Polish>,
+) -> Result<sayit_sdk_host::providers::plugin::LocalModelSpec, String> {
+    let model = override_model.unwrap_or_else(|| p.local_model(None));
+    Package::Text(model).ensure_enabled(p)?;
+    installed_llm_spec(p, model).map(|(spec, _, _)| spec)
+}
+
+fn llm_spec_for_task(
+    p: &Preferences,
+    task: Option<Task>,
+) -> Result<(sayit_sdk_host::providers::plugin::LocalModelSpec, Model), String> {
+    if let Some(extra_id) = p.extra_local_polish_for(task) {
+        let Some(extra) = crate::packs::find_installed_extra_pack(extra_id)
+            .filter(|e| e.kind() == crate::packs::ExtraPackKind::Polish)
+        else {
+            return Err("已选择的扩展本地整理模型未安装或不可用，请在本地模型页重新选择".into());
+        };
+        extra.ensure_enabled(p)?;
+        let (spec, _, kind) = extra_pack_llm_spec(&extra)?;
+        return Ok((spec, kind));
+    }
+    let model = p.local_model(task);
+    Package::Text(model).ensure_enabled(p)?;
+    let (spec, _, kind) = installed_llm_spec(p, model)?;
+    Ok((spec, kind))
+}
+
+fn llm_spec_for_subtitle(
+    p: &Preferences,
+) -> Result<(sayit_sdk_host::providers::plugin::LocalModelSpec, Model), String> {
+    if let Some(extra_id) = p.selection.extra_local_polish_for("字幕翻译") {
+        let Some(extra) = crate::packs::find_installed_extra_pack(extra_id)
+            .filter(|e| e.kind() == crate::packs::ExtraPackKind::Polish)
+        else {
+            return Err("已选择的扩展本地整理模型未安装或不可用，请在本地模型页重新选择".into());
+        };
+        extra.ensure_enabled(p)?;
+        let (spec, _, kind) = extra_pack_llm_spec(&extra)?;
+        return Ok((spec, kind));
+    }
+    if p.selection.shared_translation {
+        return llm_spec_for_task(p, Some(Task::Translate));
+    }
+    let model = p.subtitle_model();
+    Package::Text(model).ensure_enabled(p)?;
+    let (spec, _, kind) = installed_llm_spec(p, model)?;
+    Ok((spec, kind))
+}
+
+fn resolve_spec_for_path(
+    model: &Path,
+) -> Result<sayit_sdk_host::providers::plugin::LocalModelSpec, String> {
+    if let Ok(map) = MODEL_PATH_SPECS.lock()
+        && let Some(spec) = map.get(model)
+    {
+        return Ok(spec.clone());
+    }
+    for extra in crate::packs::installed_extra_packs() {
+        if extra.kind() == crate::packs::ExtraPackKind::Polish
+            && extra.model_file().ok().as_deref() == Some(model)
+            && let Ok((spec, _, _)) = extra_pack_llm_spec(&extra)
+        {
+            return Ok(spec);
+        }
+    }
+    let file_name = model
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("本地整理模型文件路径无效")?;
+    let dir = model
+        .parent()
+        .ok_or("本地整理模型缺少所在目录")?
+        .to_path_buf();
+    for polish in Polish::ALL {
+        let manifest = Package::Text(polish).manifest();
+        if manifest.data.params["model"].as_str() == Some(file_name) {
+            let fallback = format!("local-polish-{}", polish.key());
+            let spec = spec_from_manifest_and_dir(manifest, dir, &fallback, false);
+            remember_model_spec(model, &spec);
+            return Ok(spec);
+        }
+        if polish == Polish::Balanced && file_name == LEGACY_POLISH_4B_FILE {
+            let fallback = format!("local-polish-{}", polish.key());
+            let spec = spec_from_manifest_and_dir(manifest, dir, &fallback, true);
+            remember_model_spec(model, &spec);
+            return Ok(spec);
+        }
+    }
+    let stem = model
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("local-llm")
+        .to_owned();
+    let spec = sayit_sdk_host::providers::plugin::LocalModelSpec {
+        manifest_version: "0.0.0".into(),
+        plugin_id: stem.clone(),
+        provider_id: stem,
+        engine: sayit_sdk_host::local_llm::ENGINE.to_owned(),
+        model_dir: dir,
+        files: Vec::new(),
+        params: json!({
+            "model": file_name,
+            "intentTags": true,
+            "adaptiveThink": true,
+            "multiTask": true,
+        }),
+    };
+    remember_model_spec(model, &spec);
+    Ok(spec)
+}
+
+fn llm_model(p: &Preferences, model: Polish) -> Result<(PathBuf, Model), String> {
+    Package::Text(model).ensure_enabled(p)?;
+    installed_llm(p, model)
+}
+
+fn llm_model_for_task(p: &Preferences, task: Option<Task>) -> Result<(PathBuf, Model), String> {
+    let (spec, kind) = llm_spec_for_task(p, task)?;
+    Ok((spec_model_file(&spec)?, kind))
+}
+
+fn llm_model_for_subtitle(p: &Preferences) -> Result<(PathBuf, Model), String> {
+    let (spec, kind) = llm_spec_for_subtitle(p)?;
+    Ok((spec_model_file(&spec)?, kind))
+}
+
+fn installed_llm(p: &Preferences, model: Polish) -> Result<(PathBuf, Model), String> {
+    installed_llm_spec(p, model).map(|(_, file, kind)| (file, kind))
+}
+
+/// 定位 `sayit-llm` 推理程序：优先主程序同目录，开发构建回退 `../src-tauri/binaries/sayit-llm-<triple>`，
+/// 最后回退规范 `sayit_sdk_host::local_llm::bundled_engine_path()`。
+pub(crate) fn resolve_llm_engine_path() -> PathBuf {
+    let suffix = std::env::consts::EXE_SUFFIX;
+    if let Ok(exe) = std::env::current_exe() {
+        let sibling = exe.with_file_name(format!("sayit-llm{suffix}"));
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    #[cfg(debug_assertions)]
+    {
+        #[cfg(windows)]
+        const TRIPLE: &str = "x86_64-pc-windows-msvc";
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        const TRIPLE: &str = "aarch64-apple-darwin";
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        const TRIPLE: &str = "x86_64-apple-darwin";
+        let dev = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../src-tauri/binaries")
+            .join(format!("sayit-llm-{TRIPLE}{suffix}"));
+        if dev.is_file() {
+            return dev;
+        }
+    }
+    sayit_sdk_host::local_llm::bundled_engine_path()
+}
+
 fn engine_path() -> Result<PathBuf, String> {
-    let engine = std::env::current_exe()
-        .map_err(|e| e.to_string())?
-        .with_file_name(format!("sayit-llm{}", std::env::consts::EXE_SUFFIX));
+    let engine = resolve_llm_engine_path();
     if engine.is_file() {
+        sayit_sdk_host::local_llm::configure_engine_path(engine.clone());
         Ok(engine)
     } else {
         Err("测试版缺少本地整理引擎".into())
+    }
+}
+
+fn ensure_local_llm_ready() -> Result<&'static tokio::runtime::Runtime, String> {
+    let rt = model_runtime()?;
+    sayit_sdk_host::configure_runtime_handle(rt.handle().clone());
+    let engine = engine_path()?;
+    sayit_sdk_host::local_llm::configure_engine_path(engine);
+    Ok(rt)
+}
+
+fn target_lang_label(p: &Preferences) -> &'static str {
+    match p.assistant.languages.target.as_str() {
+        "ja" => "日文",
+        "ko" => "韩文",
+        "fr" => "法文",
+        "de" => "德文",
+        "es" => "西班牙文",
+        _ => "英文",
+    }
+}
+
+fn build_local_dictation_input(
+    p: &Preferences,
+    spec: &sayit_sdk_host::providers::plugin::LocalModelSpec,
+    screen: &str,
+    text: &str,
+) -> sayit_sdk_host::local_llm::PolishInput {
+    let hotwords = p.hotwords().take(prompt::MAX_HOTWORDS).collect::<Vec<_>>();
+    let note = p.render_smart_context();
+    let input = sayit_sdk_host::local_llm::PolishInput::new(
+        crate::scene_apps::scene_tag(p.dictation_scene.unwrap_or("通用")),
+        p.polish_level().tag(),
+        &hotwords,
+        &note,
+        screen,
+        text,
+    );
+    if sayit_sdk_host::local_llm::supports_intent(spec) {
+        input
+            .with_intent(true, "", target_lang_label(p))
+            .forcing(sayit_sdk_host::local_llm::Intent::Dictate)
+    } else {
+        input
     }
 }
 #[derive(Clone, PartialEq, Debug)]
@@ -2115,33 +2387,15 @@ impl Job {
         let try_ready_screen = context.as_ref().and_then(|ctx| ctx.try_ready_screen);
         let note_transcript_cb = context.as_ref().and_then(|ctx| ctx.note_transcript);
         let mut screen_vocab_synced = false;
-        struct SpecCancelGuard(Option<Arc<crate::cancellation::CancellationFlag>>);
-        impl SpecCancelGuard {
-            fn cancel_now(&mut self) {
-                if let Some(prev) = self.0.take() {
-                    prev.store(true, Ordering::Release);
-                }
-            }
-            fn replace(&mut self, next: Arc<crate::cancellation::CancellationFlag>) {
-                self.cancel_now();
-                self.0 = Some(next);
-            }
-        }
-        impl Drop for SpecCancelGuard {
-            fn drop(&mut self) {
-                self.cancel_now();
-            }
-        }
-        let can_speculate_local = self.page == Page::Dictation
+        let is_local_gpu_asr = is_local_asr && self.uses_local_gpu_asr(usage);
+        let wants_local_polish = self.page == Page::Dictation
             && matches!(self.source, Source::Live)
             && self.settings.polish
-            && !self.settings.auto_intent
             && self.settings.dictation_service().is_none()
             && self.settings.supports_polish_template();
-        let spec_result: Arc<Mutex<Option<(String, String, String, String)>>> =
-            Arc::new(Mutex::new(None));
-        let mut spec_cancel = SpecCancelGuard(None);
+        let can_speculate_local = wants_local_polish && !self.settings.auto_intent;
         let mut last_spec_raw = String::new();
+        let mut prewarm_started = false;
         let save_audio = self.page == Page::Dictation
             && matches!(self.source, Source::Live)
             && self.settings.history
@@ -2166,14 +2420,35 @@ impl Job {
                 {
                     start();
                 }
+                if !prewarm_started && wants_local_polish {
+                    prewarm_started = true;
+                    if let Ok((spec, _)) = llm_spec_for_task(&self.settings, None)
+                        && !sayit_sdk_host::local_llm::has_loaded_plugin(&spec.plugin_id)
+                        && let Ok(rt) = ensure_local_llm_ready()
+                    {
+                        rt.spawn(async move {
+                            let _ = sayit_sdk_host::local_llm::prewarm(&spec).await;
+                        });
+                    }
+                }
                 if !screen_vocab_synced
-                    && is_local_asr
                     && let Some(ready_fn) = try_ready_screen
                     && let Some(screen_text) = ready_fn()
                 {
                     screen_vocab_synced = true;
-                    let terms = extract_screen_vocab_terms(&screen_text);
-                    session.set_dynamic_vocabulary(terms);
+                    if is_local_asr {
+                        let terms = extract_screen_vocab_terms(&screen_text);
+                        session.set_dynamic_vocabulary(terms);
+                    }
+                    if can_speculate_local
+                        && !self.stop.requested()
+                        && let Ok((spec, _)) = llm_spec_for_task(&self.settings, None)
+                        && ensure_local_llm_ready().is_ok()
+                    {
+                        let input =
+                            build_local_dictation_input(&self.settings, &spec, &screen_text, "");
+                        sayit_sdk_host::local_llm::speculate(spec, input);
+                    }
                 }
                 if raw_voice_heard.load(Ordering::Acquire) {
                     idle_watchdog.mark_voice_heard();
@@ -2194,8 +2469,15 @@ impl Job {
                     || (self.page == Page::Captions
                         && matches!(session, recognition::Session::Cloud(_)))
                 {
+                    let accepted = {
+                        let gpu_active =
+                            is_local_gpu_asr && last_local_asr_stat().is_none_or(|s| s.on_gpu);
+                        let _asr_turn =
+                            gpu_active.then(sayit_sdk_host::local_llm::asr_gpu_turn);
+                        session.accept(pcm, elapsed, &self.stop.capture)?
+                    };
                     if let Some((_last_line, spoken)) = receive(
-                        session.accept(pcm, elapsed, &self.stop.capture)?,
+                        accepted,
                         &mut idle_watchdog,
                         elapsed,
                         true,
@@ -2213,75 +2495,19 @@ impl Job {
                             if self.settings.should_polish(&candidate) && candidate != last_spec_raw
                             {
                                 last_spec_raw = candidate.clone();
-                                let flag = Arc::new(crate::cancellation::CancellationFlag::default());
-                                spec_cancel.replace(flag.clone());
-                                let out_slot = spec_result.clone();
-                                let prefs_clone = self.settings.clone();
-                                let screen_snap = try_ready_screen.and_then(|f| f()).unwrap_or_default();
-                                let _ = std::thread::Builder::new()
-                                    .name("sayit-spec-polish".into())
-                                    .spawn(move || {
-                                        let Ok((model_path, kind)) = llm_model_for_task(&prefs_clone, None) else {
-                                            return;
-                                        };
-                                        let hotwords = prefs_clone
-                                            .hotwords()
-                                            .take(prompt::MAX_HOTWORDS)
-                                            .collect::<Vec<_>>();
-                                        let note = prefs_clone.render_smart_context();
-                                        let target_lang = match prefs_clone.assistant.languages.target.as_str() {
-                                            "ja" => "日文",
-                                            "ko" => "韩文",
-                                            "fr" => "法文",
-                                            "de" => "德文",
-                                            "es" => "西班牙文",
-                                            _ => "英文",
-                                        };
-                                        let (head, body) = prompt::PolishInput {
-                                            scene: crate::scene_apps::scene_tag(
-                                                prefs_clone.dictation_scene.unwrap_or("通用"),
-                                            ),
-                                            level: prefs_clone.polish_level().tag(),
-                                            hotwords,
-                                            note,
-                                            screen: screen_snap.clone(),
-                                            intent: (kind == Model::Current).then(|| prompt::IntentInput {
-                                                editable: true,
-                                                selection: String::new(),
-                                                target_lang,
-                                                forced: Some(prompt::Intent::Dictate),
-                                            }),
-                                            text: candidate.clone(),
-                                        }
-                                        .prompt();
-                                        let tail = format!(
-                                            "{}{}",
-                                            prompt::V12_FORCED_TAIL,
-                                            prompt::Intent::Dictate.tag()
-                                        );
-                                        if flag.load(Ordering::Acquire) {
-                                            return;
-                                        }
-                                        let Ok(rt) = local_runtime() else { return };
-                                        let generated = rt.block_on(async {
-                                            let mut client = LocalModel::open(model_path, &flag).await?;
-                                            client
-                                                .generate_speculative(&candidate, &head, &body, &tail)
-                                                .await
-                                        });
-                                        if let Ok(text) = generated
-                                            && !flag.load(Ordering::Acquire)
-                                            && !text.trim().is_empty()
-                                            && let Ok(mut guard) = out_slot.lock()
-                                        {
-                                            *guard = Some((
-                                                candidate,
-                                                screen_snap,
-                                                format!("{head}{body}{tail}"),
-                                                text,
-                                            ));
-                                        }
-                                    });
+                                let screen_snap =
+                                    try_ready_screen.and_then(|f| f()).unwrap_or_default();
+                                if let Ok((spec, _)) = llm_spec_for_task(&self.settings, None)
+                                    && ensure_local_llm_ready().is_ok()
+                                {
+                                    let input = build_local_dictation_input(
+                                        &self.settings,
+                                        &spec,
+                                        &screen_snap,
+                                        &candidate,
+                                    );
+                                    sayit_sdk_host::local_llm::speculate(spec, input);
+                                }
                             }
                         }
                     }
@@ -2346,9 +2572,12 @@ impl Job {
             self.send(Event::Processing(Stage::Recognize))?;
         }
         let final_elapsed = samples * 1000 / TARGET_SAMPLE_RATE as u64;
-        let finish_res = session
-            .finish(final_elapsed)
-            .and_then(|out| receive(out, &mut idle_watchdog, final_elapsed, true));
+        let finish_res = {
+            let gpu_active = is_local_gpu_asr && last_local_asr_stat().is_none_or(|s| s.on_gpu);
+            let _asr_turn = gpu_active.then(sayit_sdk_host::local_llm::asr_gpu_turn);
+            session.finish(final_elapsed)
+        }
+        .and_then(|out| receive(out, &mut idle_watchdog, final_elapsed, true));
         if finish_res.is_err() {
             // 录音结束后识别报错时，发送原始 PCM 供失败历史留档与后续补识别。
             if capture_history_pcm
@@ -2433,60 +2662,33 @@ impl Job {
                         .is_some_and(|f| f.bypass_min(&self.settings.intent_scope, &raw))));
         let unsupported = polish && !self.settings.supports_polish_template();
         if unsupported {
-            spec_cancel.cancel_now();
             return Err("本地听写整理模型只支持内置的润色模板，其他模板请换用大模型".into());
         }
         let mut dispatched_intent = false;
         let (smart_text, smart_applied) = if polish {
             if self.cancel.load(Ordering::Acquire) {
-                spec_cancel.cancel_now();
                 return Err("已取消处理".into());
             }
-            let actual_screen = focus.as_ref().map(|f| f.screen.as_str()).unwrap_or("");
-            let spec_hit = if can_speculate_local
-                && focus.as_ref().is_none_or(|f| f.selection.is_empty())
+            let mut intent_hit = None;
+            let out = self.transform_with_context_inner(
+                Task::Polish,
+                &raw,
+                focus.as_ref(),
+                false,
+                &mut intent_hit,
+            )?;
+            if let Some(meta) = context.as_ref().and_then(|c| c.trace_meta)
+                && let Some(kind) = intent_hit
             {
-                spec_result
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .filter(|(raw_k, scr_k, _, _)| raw_k == &raw && scr_k == actual_screen)
-                    .map(|(_, _, prompt_in, polished)| (prompt_in, polished))
-            } else {
-                None
-            };
-            spec_cancel.cancel_now();
-            if let Some((prompt_in, precomputed)) = spec_hit {
-                if self.settings.history && self.settings.history_prefs.save_smart_input {
-                    let _ = self.send(Event::SmartTrace {
-                        input: prompt_in,
-                        raw_output: precomputed.clone(),
-                    });
-                }
-                (precomputed, true)
-            } else {
-                let mut intent_hit = None;
-                let out = self.transform_with_context_inner(
-                    Task::Polish,
-                    &raw,
-                    focus.as_ref(),
-                    false,
-                    &mut intent_hit,
-                )?;
-                if let Some(meta) = context.as_ref().and_then(|c| c.trace_meta)
-                    && let Some(kind) = intent_hit
-                {
-                    meta.borrow_mut().intent = Some(kind);
-                }
-                dispatched_intent = matches!(intent_hit, Some("edit" | "translate"));
-                match out {
-                    Output::Text(s) => (s, !self.stop.skip.load(Ordering::Acquire)),
-                    Output::Snippet(s) => return Ok(Output::Snippet(s)),
-                    draft => return Ok(draft),
-                }
+                meta.borrow_mut().intent = Some(kind);
+            }
+            dispatched_intent = matches!(intent_hit, Some("edit" | "translate"));
+            match out {
+                Output::Text(s) => (s, !self.stop.skip.load(Ordering::Acquire)),
+                Output::Snippet(s) => return Ok(Output::Snippet(s)),
+                draft => return Ok(draft),
             }
         } else {
-            spec_cancel.cancel_now();
             self.send(Event::Processing(Stage::Process))?;
             (self.with_punctuation(&raw)?, false)
         };
@@ -2512,12 +2714,12 @@ impl Job {
         Ok(Output::Text(final_text))
     }
 
-    fn dictation_has_builtin_punctuation(&self) -> bool {
+    fn uses_local_gpu_asr(&self, usage: Recognition) -> bool {
         if let Some(extra_id) = self
             .settings
             .selection
             .extra_local_asr
-            .get(&Recognition::Dictation)
+            .get(&usage)
             .map(String::as_str)
             .filter(|s| !s.trim().is_empty())
             && let Some(extra) = crate::packs::find_installed_extra_pack(extra_id)
@@ -2527,8 +2729,12 @@ impl Job {
             return extra.manifest.data.engine == "transcribe-cpp";
         }
         self.settings
-            .speech_model(Recognition::Dictation)
+            .speech_model(usage)
             .built_in_punctuation()
+    }
+
+    fn dictation_has_builtin_punctuation(&self) -> bool {
+        self.uses_local_gpu_asr(Recognition::Dictation)
     }
 
     fn fallback_dictation_text(&self, raw: &str) -> String {
@@ -3213,29 +3419,31 @@ impl Job {
                         &self.cancel,
                     )
                     .await?
-                } else if let Ok((model, Model::Current)) = llm_model_for_task(p, Some(Task::Edit)) {
+                } else if let Ok((spec, Model::Current)) = llm_spec_for_task(p, Some(Task::Edit))
+                    && sayit_sdk_host::local_llm::supports_intent(&spec)
+                {
                     if selection.chars().count() > intent::SELECTION_CHARS {
                         return Err("选中文本过长，为避免只处理部分内容，已停止选区编辑".into());
                     }
                     let hotwords = p.hotwords().take(prompt::MAX_HOTWORDS).collect::<Vec<_>>();
-                    let (head, body) = prompt::PolishInput {
-                        scene: crate::scene_apps::scene_tag(p.dictation_scene.unwrap_or("通用")),
-                        level: p.polish_level().tag(),
-                        hotwords,
-                        note: p.render_smart_context(),
-                        screen: String::new(),
-                        intent: Some(prompt::IntentInput {
-                            editable: true,
-                            selection: selection.clone(),
-                            target_lang: target_lang(),
-                            forced: Some(prompt::Intent::Edit),
-                        }),
-                        text: spoken.clone(),
+                    let input = sayit_sdk_host::local_llm::PolishInput::new(
+                        crate::scene_apps::scene_tag(p.dictation_scene.unwrap_or("通用")),
+                        p.polish_level().tag(),
+                        &hotwords,
+                        &p.render_smart_context(),
+                        "",
+                        &spoken,
+                    )
+                    .with_intent(true, &selection, target_lang())
+                    .forcing(sayit_sdk_host::local_llm::Intent::Edit);
+                    let polished = run_on_model_runtime(&self.cancel, async move {
+                        sayit_sdk_host::local_llm::polish(&spec, &input).await
+                    })
+                    .await?;
+                    if polished.text.trim().is_empty() {
+                        return Err("本地模型未返回文本".into());
                     }
-                    .prompt();
-                    let tail = format!("{}{}", prompt::V12_FORCED_TAIL, prompt::Intent::Edit.tag());
-                    let mut client = LocalModel::open(model, &self.cancel).await?;
-                    client.generate(&spoken, &head, &body, &tail).await?
+                    polished.text
                 } else {
                     return Err("未配置可用于选区编辑的模型".into());
                 };
@@ -3263,30 +3471,31 @@ impl Job {
                             &self.cancel,
                         )
                         .await?
-                    } else if let Ok((model, Model::Current)) = llm_model_for_task(p, Some(Task::Edit)) {
+                    } else if let Ok((spec, Model::Current)) = llm_spec_for_task(p, Some(Task::Edit))
+                        && sayit_sdk_host::local_llm::supports_intent(&spec)
+                    {
                         if selection.chars().count() > intent::SELECTION_CHARS {
                             return Err("选中文本过长，为避免只处理部分内容，已停止选区编辑".into());
                         }
                         let hotwords = p.hotwords().take(prompt::MAX_HOTWORDS).collect::<Vec<_>>();
-                        let (head, body) = prompt::PolishInput {
-                            scene: crate::scene_apps::scene_tag(p.dictation_scene.unwrap_or("通用")),
-                            level: p.polish_level().tag(),
-                            hotwords,
-                            note: p.render_smart_context(),
-                            screen: String::new(),
-                            intent: Some(prompt::IntentInput {
-                                editable: true,
-                                selection: selection.clone(),
-                                target_lang: target_lang(),
-                                forced: Some(prompt::Intent::Translate),
-                            }),
-                            text: spoken.clone(),
+                        let input = sayit_sdk_host::local_llm::PolishInput::new(
+                            crate::scene_apps::scene_tag(p.dictation_scene.unwrap_or("通用")),
+                            p.polish_level().tag(),
+                            &hotwords,
+                            &p.render_smart_context(),
+                            "",
+                            &spoken,
+                        )
+                        .with_intent(true, &selection, target_lang())
+                        .forcing(sayit_sdk_host::local_llm::Intent::Translate);
+                        let polished = run_on_model_runtime(&self.cancel, async move {
+                            sayit_sdk_host::local_llm::polish(&spec, &input).await
+                        })
+                        .await?;
+                        if polished.text.trim().is_empty() {
+                            return Err("本地模型未返回文本".into());
                         }
-                        .prompt();
-                        let tail =
-                            format!("{}{}", prompt::V12_FORCED_TAIL, prompt::Intent::Translate.tag());
-                        let mut client = LocalModel::open(model, &self.cancel).await?;
-                        client.generate(&spoken, &head, &body, &tail).await?
+                        polished.text
                     } else {
                         return Err("未配置可用于翻译选区的模型".into());
                     }
@@ -3304,11 +3513,28 @@ impl Job {
                         &self.cancel,
                     )
                     .await?
-                } else if let Ok((model, Model::Current)) = llm_model_for_task(p, Some(Task::Translate)) {
+                } else if let Ok((spec, Model::Current)) =
+                    llm_spec_for_task(p, Some(Task::Translate))
+                    && sayit_sdk_host::local_llm::supports_tasks(&spec)
+                {
                     let (source, target) = p.languages(false).local_languages()?;
-                    let (head, body, tail) = prompt::subtitle_translate_prompt(&spoken, source, target);
-                    let mut client = LocalModel::open(model, &self.cancel).await?;
-                    client.generate(&spoken, &head, &body, &tail).await?
+                    let spoken_owned = spoken.clone();
+                    let source_owned = source.to_owned();
+                    let target_owned = target.to_owned();
+                    let translated = run_on_model_runtime(&self.cancel, async move {
+                        sayit_sdk_host::local_llm::subtitle_translate(
+                            &spec,
+                            &spoken_owned,
+                            &source_owned,
+                            &target_owned,
+                        )
+                        .await
+                    })
+                    .await?;
+                    if translated.trim().is_empty() {
+                        return Err("本地模型未返回文本".into());
+                    }
+                    translated
                 } else {
                     return Err("未配置可用于翻译输入的模型".into());
                 };
@@ -3787,12 +4013,14 @@ impl Job {
         route: &Routing,
         intent_hit: &mut Option<&'static str>,
     ) -> Result<Output, String> {
-        use prompt::*;
         let p = &self.settings;
-        let (model, kind) = if self.page == Page::Captions && task == Task::Translate {
-            llm_model_for_subtitle(p)?
+        let (spec, kind) = if self.page == Page::Captions && task == Task::Translate {
+            llm_spec_for_subtitle(p)?
         } else {
-            llm_model_for_task(p, (self.page == Page::Assistant || task == Task::Summary).then_some(task))?
+            llm_spec_for_task(
+                p,
+                (self.page == Page::Assistant || task == Task::Summary).then_some(task),
+            )?
         };
         if kind == Model::Current
             && let Some(intent::OnlineResolution::Dispatch {
@@ -3840,72 +4068,20 @@ impl Job {
                 }
             }
         }
-        let automatic = route.classify() && kind == Model::Current;
-        let hotwords = p.hotwords().take(prompt::MAX_HOTWORDS).collect::<Vec<_>>();
-        let (head, body, tail) = match task {
-            Task::Summary => summarize_prompt(
-                text,
-                &hotwords,
-                ["meeting_notes", "brief", "action_items"][p.summary_style],
-            ),
-            Task::Translate => {
-                let (source, target) =
-                    p.languages(self.page == Page::Captions).local_languages()?;
-                subtitle_translate_prompt(text, source, target)
-            }
+        match task {
             Task::Optimize => return Err("请从字幕编辑器启动 AI 优化".into()),
             Task::Ask => return Err("请先选择问答模型".into()),
-            Task::Edit | Task::Polish => {
-                let editing = task == Task::Edit;
-                let (head, body) = PolishInput {
-                    scene: crate::scene_apps::scene_tag(p.dictation_scene.unwrap_or("通用")),
-                    level: p.polish_level().tag(),
-                    hotwords,
-                    note: p.render_smart_context(),
-                    screen: screen.into(),
-                    intent: if editing {
-                        Some(IntentInput {
-                            editable: true,
-                            selection: text.into(),
-                            target_lang: route.language,
-                            forced: Some(Intent::Edit),
-                        })
-                    } else if automatic {
-                        Some(route.local_input())
-                    } else if kind == Model::Current {
-                        // 对齐主分支 smart_text.rs:1023-1057：支持意图的本地模型在关闭自动意图/悬浮球时
-                        // 同样携带 <target_lang> 并强制 <dictate>，匹配训练分布。
-                        Some(IntentInput {
-                            editable: true,
-                            selection: String::new(),
-                            target_lang: route.language,
-                            forced: Some(Intent::Dictate),
-                        })
-                    } else {
-                        None
-                    },
-                    text: if editing {
-                        self.command.clone()
-                    } else {
-                        text.to_owned()
-                    },
-                }
-                .prompt();
-                let tail = if automatic {
-                    "</text><|im_end|>\n<|im_start|>assistant\n<think>\n".to_string()
-                } else {
-                    let intent = if editing {
-                        Intent::Edit
-                    } else {
-                        Intent::Dictate
-                    };
-                    format!("{V12_FORCED_TAIL}{}", intent.tag())
-                };
-                (head, body, tail)
+            Task::Summary | Task::Translate
+                if kind == Model::Legacy || !sayit_sdk_host::local_llm::supports_tasks(&spec) =>
+            {
+                return Err("翻译、选区编辑和纪要需要 SayIt Polish v2.2 模型".into());
             }
-        };
-        if kind == Model::Legacy && task != Task::Polish {
-            return Err("翻译、选区编辑和纪要需要 SayIt Polish v2.2 模型".into());
+            Task::Edit
+                if kind == Model::Legacy || !sayit_sdk_host::local_llm::supports_intent(&spec) =>
+            {
+                return Err("翻译、选区编辑和纪要需要 SayIt Polish v2.2 模型".into());
+            }
+            _ => {}
         }
         let stage = if self.page == Page::Dictation && task == Task::Polish {
             Stage::Smart
@@ -3914,135 +4090,267 @@ impl Job {
         };
         self.send(Event::Processing(stage))?;
         let runtime = local_runtime()?;
+        let hotwords = p.hotwords().take(prompt::MAX_HOTWORDS).collect::<Vec<_>>();
+        let scene = crate::scene_apps::scene_tag(p.dictation_scene.unwrap_or("通用"));
+        let level = p.polish_level().tag();
+        let note = p.render_smart_context();
         let save_smart = self.page == Page::Dictation
             && task == Task::Polish
             && p.history
             && p.history_prefs.save_smart_input;
+        let automatic = route.classify()
+            && kind == Model::Current
+            && sayit_sdk_host::local_llm::supports_intent(&spec);
         let mut local_intent_hit: Option<&'static str> = None;
         let mut preserve_selection_err = false;
         let generate = async {
-            let mut client = Some(LocalModel::open(model.clone(), &self.cancel).await?);
-            if automatic {
-                let response = client
-                    .as_mut()
-                    .unwrap()
-                    .generate(text, &head, &body, &tail)
+            match task {
+                Task::Summary => {
+                    let style = ["meeting_notes", "brief", "action_items"][p.summary_style.min(2)];
+                    let spec_run = spec.clone();
+                    let text_owned = text.to_owned();
+                    let hw = hotwords.clone();
+                    let out = run_on_model_runtime(&self.cancel, async move {
+                        sayit_sdk_host::local_llm::summarize(&spec_run, &text_owned, &hw, style)
+                            .await
+                    })
                     .await?;
-                if let Some(resolved) = route.resolve_local(&response, text) {
-                    if save_smart {
-                        let _ = self.send(Event::SmartTrace {
-                            input: format!("{head}{body}{tail}"),
-                            raw_output: response,
-                        });
+                    if out.trim().is_empty() {
+                        return Err("本地模型未返回文本".into());
                     }
-                    match resolved {
-                        intent::LocalResolution::Dictate(s) => return Ok(Output::Text(s)),
-                        intent::LocalResolution::SelectionTooLong => {
-                            preserve_selection_err = true;
-                            return Err("选中文本过长，为避免只处理部分内容，已停止选区编辑".into());
+                    Ok(Output::Text(out))
+                }
+                Task::Translate => {
+                    let (source, target) =
+                        p.languages(self.page == Page::Captions).local_languages()?;
+                    if self.page != Page::Captions {
+                        let spec_run = spec.clone();
+                        let text_owned = text.to_owned();
+                        let src = source.to_owned();
+                        let dst = target.to_owned();
+                        let out = run_on_model_runtime(&self.cancel, async move {
+                            sayit_sdk_host::local_llm::subtitle_translate(
+                                &spec_run,
+                                &text_owned,
+                                &src,
+                                &dst,
+                            )
+                            .await
+                        })
+                        .await?;
+                        if out.trim().is_empty() {
+                            return Err("本地模型未返回文本".into());
                         }
-                        intent::LocalResolution::Ready {
-                            action,
-                            text: out_text,
-                            editable,
-                        } => {
-                            local_intent_hit = Some(intent_label(action));
-                            if action == Intent::Define {
-                                return Ok(Output::Assistant(intent::AssistantOutput::Definition(
-                                    out_text,
-                                )));
+                        return Ok(Output::Text(out));
+                    }
+                    let mut output = Vec::new();
+                    for part in text.lines() {
+                        if part.trim().is_empty() {
+                            output.push(String::new());
+                            continue;
+                        }
+                        let spec_run = spec.clone();
+                        let part_owned = part.to_owned();
+                        let src = source.to_owned();
+                        let dst = target.to_owned();
+                        let translated = run_on_model_runtime(&self.cancel, async move {
+                            sayit_sdk_host::local_llm::subtitle_translate(
+                                &spec_run,
+                                &part_owned,
+                                &src,
+                                &dst,
+                            )
+                            .await
+                        })
+                        .await?;
+                        if translated.trim().is_empty() {
+                            return Err("本地模型未返回文本".into());
+                        }
+                        output.push(self.translated_line(part, &translated));
+                    }
+                    Ok(Output::Text(output.join("\n")))
+                }
+                Task::Edit => {
+                    let input = sayit_sdk_host::local_llm::PolishInput::new(
+                        scene,
+                        level,
+                        &hotwords,
+                        &note,
+                        screen,
+                        &self.command,
+                    )
+                    .with_intent(true, text, route.language)
+                    .forcing(sayit_sdk_host::local_llm::Intent::Edit);
+                    let spec_run = spec.clone();
+                    let polished = run_on_model_runtime(&self.cancel, async move {
+                        sayit_sdk_host::local_llm::polish(&spec_run, &input).await
+                    })
+                    .await?;
+                    if polished.text.trim().is_empty() {
+                        return Err("本地模型未返回文本".into());
+                    }
+                    Ok(Output::Text(polished.text))
+                }
+                Task::Polish => {
+                    let base_input = sayit_sdk_host::local_llm::PolishInput::new(
+                        scene, level, &hotwords, &note, screen, text,
+                    );
+                    let trace_input = || {
+                        let (head, body) = prompt::PolishInput {
+                            scene,
+                            level,
+                            hotwords: hotwords.clone(),
+                            note: note.clone(),
+                            screen: screen.to_owned(),
+                            intent: automatic.then(|| route.local_input()),
+                            text: text.to_owned(),
+                        }
+                        .prompt();
+                        format!("{head}{body}")
+                    };
+                    if automatic {
+                        let local_in = route.local_input();
+                        let input = base_input.clone().with_intent(
+                            local_in.editable,
+                            &local_in.selection,
+                            local_in.target_lang,
+                        );
+                        let spec_run = spec.clone();
+                        let polished = run_on_model_runtime(&self.cancel, async move {
+                            sayit_sdk_host::local_llm::polish(&spec_run, &input).await
+                        })
+                        .await?;
+                        let synthetic =
+                            format!("</think>\n{}{}", polished.intent.tag(), polished.text);
+                        if let Some(resolved) = route.resolve_local(&synthetic, text) {
+                            if save_smart {
+                                let _ = self.send(Event::SmartTrace {
+                                    input: trace_input(),
+                                    raw_output: synthetic,
+                                });
                             }
-                            if !editable {
-                                return Ok(Output::Assistant(intent::AssistantOutput::EditResult {
-                                    selection: route.local_input().selection,
-                                    command: text.to_owned(),
+                            match resolved {
+                                intent::LocalResolution::Dictate(s) => return Ok(Output::Text(s)),
+                                intent::LocalResolution::SelectionTooLong => {
+                                    preserve_selection_err = true;
+                                    return Err(
+                                        "选中文本过长，为避免只处理部分内容，已停止选区编辑".into(),
+                                    );
+                                }
+                                intent::LocalResolution::Ready {
+                                    action,
                                     text: out_text,
-                                }));
-                            }
-                            return Ok(Output::Text(out_text));
-                        }
-                        intent::LocalResolution::Delegate {
-                            action,
-                            selection,
-                            spoken,
-                            editable,
-                        } => {
-                            let has_selection = !selection.trim().is_empty();
-                            // 释放本地模型锁后再派发意图，防止回退同本地模型时重入 residency::TEXT 自死锁。
-                            client = None;
-                            match self
-                                .dispatch_online_intent(
+                                    editable,
+                                } => {
+                                    local_intent_hit = Some(intent_label(action));
+                                    if action == prompt::Intent::Define {
+                                        return Ok(Output::Assistant(
+                                            intent::AssistantOutput::Definition(out_text),
+                                        ));
+                                    }
+                                    if !editable {
+                                        return Ok(Output::Assistant(
+                                            intent::AssistantOutput::EditResult {
+                                                selection: route.local_input().selection,
+                                                command: text.to_owned(),
+                                                text: out_text,
+                                            },
+                                        ));
+                                    }
+                                    return Ok(Output::Text(out_text));
+                                }
+                                intent::LocalResolution::Delegate {
                                     action,
                                     selection,
                                     spoken,
-                                    editable && !route.selection_changed(),
-                                    route.selection_truncated(),
-                                    screen,
-                                )
-                                .await
-                            {
-                                Ok(out) => {
-                                    local_intent_hit = Some(intent_label(action));
-                                    return Ok(out);
-                                }
-                                Err(err)
-                                    if !has_selection
-                                        && !self.cancel.load(Ordering::Acquire)
-                                        && !self.stop.skip.load(Ordering::Acquire) =>
-                                {
-                                    let _ = self.send(Event::Notice(format!(
-                                        "意图执行失败，已按普通听写处理：{err}"
-                                    )));
-                                    // 落入下方强制听写重新生成。
-                                }
-                                Err(err) => {
-                                    if has_selection {
-                                        preserve_selection_err = true;
+                                    editable,
+                                } => {
+                                    let has_selection = !selection.trim().is_empty();
+                                    match self
+                                        .dispatch_online_intent(
+                                            action,
+                                            selection,
+                                            spoken,
+                                            editable && !route.selection_changed(),
+                                            route.selection_truncated(),
+                                            screen,
+                                        )
+                                        .await
+                                    {
+                                        Ok(out) => {
+                                            local_intent_hit = Some(intent_label(action));
+                                            return Ok(out);
+                                        }
+                                        Err(err)
+                                            if !has_selection
+                                                && !self.cancel.load(Ordering::Acquire)
+                                                && !self.stop.skip.load(Ordering::Acquire) =>
+                                        {
+                                            let _ = self.send(Event::Notice(format!(
+                                                "意图执行失败，已按普通听写处理：{err}"
+                                            )));
+                                            // 落入下方强制听写重新生成。
+                                        }
+                                        Err(err) => {
+                                            if has_selection {
+                                                preserve_selection_err = true;
+                                            }
+                                            return Err(err);
+                                        }
                                     }
-                                    return Err(err);
                                 }
                             }
                         }
+                        // 标签不完整或超出本次允许的范围时，使用固定听写重新生成。
+                        let forced_input = base_input
+                            .with_intent(true, "", route.language)
+                            .forcing(sayit_sdk_host::local_llm::Intent::Dictate);
+                        let spec_forced = spec.clone();
+                        let polished = run_on_model_runtime(&self.cancel, async move {
+                            sayit_sdk_host::local_llm::polish(&spec_forced, &forced_input).await
+                        })
+                        .await?;
+                        if polished.text.trim().is_empty() {
+                            return Err("本地模型未返回文本".into());
+                        }
+                        if save_smart {
+                            let _ = self.send(Event::SmartTrace {
+                                input: trace_input(),
+                                raw_output: polished.text.clone(),
+                            });
+                        }
+                        return Ok(Output::Text(polished.text));
                     }
-                }
-                // 标签不完整或超出本次允许的范围时，使用固定听写重新生成。
-                let forced_tail = format!("{V12_FORCED_TAIL}{}", Intent::Dictate.tag());
-                let mut client = match client {
-                    Some(c) => c,
-                    None => LocalModel::open(model, &self.cancel).await?,
-                };
-                let raw = client
-                    .generate(text, &head, &body, &forced_tail)
+                    let input = if sayit_sdk_host::local_llm::supports_intent(&spec) {
+                        base_input
+                            .with_intent(true, "", route.language)
+                            .forcing(sayit_sdk_host::local_llm::Intent::Dictate)
+                    } else {
+                        base_input
+                    };
+                    let spec_run = spec.clone();
+                    let polished = run_on_model_runtime(&self.cancel, async move {
+                        sayit_sdk_host::local_llm::polish(&spec_run, &input).await
+                    })
                     .await?;
-                if save_smart {
-                    let _ = self.send(Event::SmartTrace {
-                        input: format!("{head}{body}{forced_tail}"),
-                        raw_output: raw.clone(),
-                    });
+                    if polished.text.trim().is_empty() {
+                        return Err("本地模型未返回文本".into());
+                    }
+                    if save_smart {
+                        let _ = self.send(Event::SmartTrace {
+                            input: trace_input(),
+                            raw_output: polished.text.clone(),
+                        });
+                    }
+                    Ok(Output::Text(polished.text))
                 }
-                return Ok(Output::Text(raw));
+                Task::Optimize | Task::Ask => unreachable!(),
             }
-            let client = client.as_mut().unwrap();
-            if self.page != Page::Captions || task != Task::Translate {
-                let raw = client.generate(text, &head, &body, &tail).await?;
-                if save_smart {
-                    let _ = self.send(Event::SmartTrace {
-                        input: format!("{head}{body}{tail}"),
-                        raw_output: raw.clone(),
-                    });
-                }
-                return Ok(Output::Text(raw));
-            }
-            let mut output = Vec::new();
-            for part in text.lines() {
-                let translated = client.generate(part, &head, &plain(part), &tail).await?;
-                output.push(self.translated_line(part, &translated));
-            }
-            Ok(Output::Text(output.join("\n")))
         };
         let res = runtime.block_on(async {
             tokio::select! {
                 biased;
+                _ = self.cancel.cancelled() => Err("已取消本地处理".into()),
                 _ = self.stop.skip.cancelled() => self.with_punctuation(text).map(Output::Text),
                 output = generate => output,
             }
@@ -4113,7 +4421,6 @@ impl Job {
             let sdk_translator: Arc<
                 Mutex<Option<((String, String, String), cloud::Translator<'static>)>>,
             > = Arc::new(Mutex::new(None));
-            let mut local_client: Option<(PathBuf, LocalModel<'_>)> = None;
             let mut last_llm_route: Option<(String, String, String)> = None;
             let mut last_seen_revision: u64 = read_state().revision;
 
@@ -4144,7 +4451,6 @@ impl Job {
                                     if let Ok(mut guard) = sdk_translator.lock() {
                                         *guard = None;
                                     }
-                                    local_client = None;
                                 }
                             }
                             continue;
@@ -4165,12 +4471,10 @@ impl Job {
                         if let Ok(mut guard) = sdk_translator.lock() {
                             *guard = None;
                         }
-                        local_client = None;
                         continue;
                     }
                     let prefs = &st.prefs;
                     if prefs.cloud_captions() {
-                        local_client = None;
                         if let Some(choice) = prefs.dedicated_translation_for(true) {
                             cancel_active(&active_tokens);
                             last_llm_route = None;
@@ -4433,106 +4737,95 @@ impl Job {
                             continue;
                         }
                     };
-                    let (model_path, model_kind) = match llm_model_for_subtitle(prefs) {
+                    let (spec, model_kind) = match llm_spec_for_subtitle(prefs) {
                         Ok(pair) => pair,
                         Err(err) => {
                             let _ = tx_ev.send(Event::TranslationError(err));
                             continue;
                         }
                     };
-                    if model_kind != Model::Current {
+                    if model_kind != Model::Current
+                        || !sayit_sdk_host::local_llm::supports_tasks(&spec)
+                    {
                         let _ = tx_ev.send(Event::TranslationError(
                             "实时翻译需要 SayIt Polish v2.2 模型，请在模型页选择或关闭实时翻译"
                                 .into(),
                         ));
                         continue;
                     }
+                    let model_rt = match ensure_local_llm_ready() {
+                        Ok(rt) => rt,
+                        Err(err) => {
+                            let _ = tx_ev.send(Event::TranslationError(err));
+                            continue;
+                        }
+                    };
+                    let model_id = spec.plugin_id.clone();
                     let local_still_same = || -> bool {
                         let cur = read_state();
                         cur.enabled
                             && !cur.prefs.cloud_captions()
                             && cur.source == st.source
                             && cur.target == st.target
-                            && llm_model_for_subtitle(&cur.prefs)
+                            && llm_spec_for_subtitle(&cur.prefs)
                                 .ok()
-                                .map(|(p, _)| p)
-                                == Some(model_path.clone())
+                                .map(|(s, _)| s.plugin_id)
+                                == Some(model_id.clone())
                     };
-                    if local_client.as_ref().map(|(p, _)| p) != Some(&model_path) {
-                        local_client = None;
-                        let open_fut = LocalModel::open(model_path.clone(), &root_cancel);
-                        tokio::pin!(open_fut);
-                        let opened = loop {
-                            tokio::select! {
-                                biased;
-                                _ = root_cancel.cancelled() => break None,
-                                _ = state_notify.notified() => {
-                                    last_seen_revision = read_state().revision;
-                                    if !local_still_same() {
-                                        break Some(None);
-                                    }
-                                }
-                                res = &mut open_fut => break Some(Some(res)),
-                            }
-                        };
-                        let Some(opened) = opened else {
-                            break;
-                        };
-                        let Some(opened) = opened else {
-                            continue;
-                        };
-                        match opened {
-                            Ok(client) => local_client = Some((model_path.clone(), client)),
-                            Err(err) if !root_cancel.load(Ordering::Acquire) => {
-                                let _ = tx_ev.send(Event::TranslationError(err));
-                                continue;
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    let (head, body, tail) = prompt::subtitle_translate_prompt(&source, from, to);
-                    let mut drop_local_client = false;
+                    let src_text = source.clone();
+                    let from_owned = from.to_owned();
+                    let to_owned = to.to_owned();
+                    let mut task = AbortOnDrop(model_rt.spawn(async move {
+                        sayit_sdk_host::local_llm::subtitle_translate(
+                            &spec,
+                            &src_text,
+                            &from_owned,
+                            &to_owned,
+                        )
+                        .await
+                    }));
                     let mut exit_loop = false;
-                    if let Some((_, c)) = local_client.as_mut() {
-                        let gen_fut = c.generate(&source, &head, &body, &tail);
-                        tokio::pin!(gen_fut);
-                        let generated = loop {
-                            tokio::select! {
-                                biased;
-                                _ = root_cancel.cancelled() => {
-                                    exit_loop = true;
+                    let generated = loop {
+                        tokio::select! {
+                            biased;
+                            _ = root_cancel.cancelled() => {
+                                exit_loop = true;
+                                break None;
+                            }
+                            _ = state_notify.notified() => {
+                                last_seen_revision = read_state().revision;
+                                if !local_still_same() {
                                     break None;
                                 }
-                                _ = state_notify.notified() => {
-                                    last_seen_revision = read_state().revision;
-                                    if !local_still_same() {
-                                        drop_local_client = true;
-                                        break None;
-                                    }
-                                }
-                                res = &mut gen_fut => break Some(res),
                             }
-                        };
-                        if let Some(generated) = generated {
-                            match generated {
-                                Ok(value) => {
-                                    if local_still_same() && !root_cancel.load(Ordering::Acquire) {
-                                        let line = value.lines().collect::<Vec<_>>().join(" ");
+                            res = &mut task.0 => break Some(res),
+                        }
+                    };
+                    if let Some(generated) = generated {
+                        match generated {
+                            Ok(Ok(value)) => {
+                                if local_still_same() && !root_cancel.load(Ordering::Acquire) {
+                                    let line = value.lines().collect::<Vec<_>>().join(" ");
+                                    if !line.trim().is_empty() {
                                         let _ = tx_ev.send(Event::Translation(at, line, kind));
                                     }
                                 }
-                                Err(err) if !root_cancel.load(Ordering::Acquire) => {
-                                    drop_local_client = true;
+                            }
+                            Ok(Err(err)) => {
+                                if root_cancel.load(Ordering::Acquire) {
+                                    exit_loop = true;
+                                } else {
                                     let _ = tx_ev.send(Event::TranslationError(format!(
                                         "单句翻译失败，后续将自动重试：{err}"
                                     )));
                                 }
-                                Err(_) => exit_loop = true,
+                            }
+                            Err(_) => {
+                                if root_cancel.load(Ordering::Acquire) {
+                                    exit_loop = true;
+                                }
                             }
                         }
-                    }
-                    if drop_local_client {
-                        local_client = None;
                     }
                     if exit_loop {
                         break;
@@ -4688,31 +4981,38 @@ pub(crate) fn run_summary_background(
         }
         // 未配置在线 LLM 且非纯云端模式时自动回退已安装的本机 Polish v2.2 模型。
         let can_fallback_local = p.execution != crate::application::ExecutionMode::Cloud
-            && llm_model_for_task(p, Some(Task::Summary))
-                .is_ok_and(|(_, kind)| kind == Model::Current);
+            && llm_spec_for_task(p, Some(Task::Summary)).is_ok_and(|(spec, kind)| {
+                kind == Model::Current && sayit_sdk_host::local_llm::supports_tasks(&spec)
+            });
         if !can_fallback_local {
             return Err("请先选择会议纪要模型".into());
         }
     }
-    let (model, kind) = llm_model_for_task(p, Some(Task::Summary))?;
-    if kind != Model::Current {
+    let (spec, kind) = llm_spec_for_task(p, Some(Task::Summary))?;
+    if kind != Model::Current || !sayit_sdk_host::local_llm::supports_tasks(&spec) {
         return Err("本地会议纪要需要 SayIt Polish v2.2 模型".into());
     }
     let hotwords = p.hotwords().take(prompt::MAX_HOTWORDS).collect::<Vec<_>>();
-    let (head, body, tail) = prompt::summarize_prompt(
-        trimmed,
-        &hotwords,
-        ["meeting_notes", "brief", "action_items"][p.summary_style.min(2)],
-    );
+    let style = ["meeting_notes", "brief", "action_items"][p.summary_style.min(2)];
+    let trimmed_owned = trimmed.to_owned();
     let rt = local_runtime()?;
     rt.block_on(async {
-        let mut client = LocalModel::open(model, cancel).await?;
-        let out = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err("已取消生成纪要".into()),
-            res = client.generate(trimmed, &head, &body, &tail) => res?,
-        };
-        Ok(out.trim().to_owned())
+        let out = run_on_model_runtime(cancel, async move {
+            sayit_sdk_host::local_llm::summarize(&spec, &trimmed_owned, &hotwords, style).await
+        })
+        .await
+        .map_err(|e| {
+            if cancel.load(Ordering::Acquire) {
+                "已取消生成纪要".to_owned()
+            } else {
+                e
+            }
+        })?;
+        let trimmed_out = out.trim();
+        if trimmed_out.is_empty() {
+            return Err("本地模型未返回文本".into());
+        }
+        Ok(trimmed_out.to_owned())
     })
 }
 
@@ -4747,20 +5047,63 @@ pub(crate) fn local_runtime() -> Result<tokio::runtime::Runtime, String> {
         .map_err(|e| e.to_string())
 }
 
-// 常驻子进程的管道需绑定长寿命 I/O 驱动，单次任务的 runtime 退出不能关闭它。
+/// 返回长寿命多线程 Tokio 运行时句柄，供 `sayit_sdk_host::configure_runtime_handle` 复用。
+pub(crate) fn local_runtime_handle() -> Option<tokio::runtime::Handle> {
+    model_runtime().ok().map(|rt| rt.handle().clone())
+}
+
+// 常驻子进程与 `sayit_sdk_host` 异步任务需绑定长寿命多线程 I/O 驱动，单次任务的 runtime 退出不能关闭它。
 fn model_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
     static DRIVER: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
         std::sync::OnceLock::new();
     DRIVER
         .get_or_init(|| {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 4))
+                .unwrap_or(2);
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
+                .worker_threads(workers)
+                .thread_name("sayit-local-rt")
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())
         })
         .as_ref()
         .map_err(Clone::clone)
+}
+
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// 将 `sayit_sdk_host::local_llm` 异步调用派发至长寿命 `model_runtime()` 上执行，
+/// 保证子进程管道始终绑定在进程级 I/O 驱动上，并在取消或上层 `select!` 丢弃时通过 abort 触发协议级取消。
+async fn run_on_model_runtime<T, F>(
+    cancel: &crate::cancellation::CancellationFlag,
+    fut: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = Result<T, String>> + Send + 'static,
+{
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消本地处理".into());
+    }
+    let rt = ensure_local_llm_ready()?;
+    let mut guard = AbortOnDrop(rt.spawn(fut));
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err("已取消本地处理".into()),
+        res = &mut guard.0 => match res {
+            Ok(inner) => inner,
+            Err(err) if err.is_cancelled() => Err("已取消本地处理".into()),
+            Err(_) => Err("本地模型任务异常退出".into()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -4784,13 +5127,8 @@ pub struct LocalLlmRunStat {
     pub tokens_per_sec: Option<f64>,
 }
 
-static LAST_LOCAL_LLM_LOAD: std::sync::LazyLock<Mutex<Option<LocalLlmLoadStat>>> =
+static LAST_RAW_LLM_LOAD: std::sync::LazyLock<Mutex<Option<LocalLlmLoadStat>>> =
     std::sync::LazyLock::new(|| Mutex::new(None));
-static RECENT_LOCAL_LLM_RUNS: std::sync::LazyLock<Mutex<std::collections::VecDeque<LocalLlmRunStat>>> =
-    std::sync::LazyLock::new(|| Mutex::new(std::collections::VecDeque::with_capacity(10)));
-/// Windows WDDM 将常驻 `sayit-llm` 专用显存换出到共享内存的一次性加急唤醒标记。
-#[cfg(windows)]
-static LOCAL_LLM_VRAM_DEMOTED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "macos")]
 const LOCAL_LLM_DRAFT_TOKENS: u64 = 15;
@@ -4804,125 +5142,117 @@ fn local_llm_threads() -> usize {
 
 #[cfg(windows)]
 pub(crate) fn consume_local_llm_vram_demoted_flag() -> bool {
-    LOCAL_LLM_VRAM_DEMOTED.swap(false, Ordering::AcqRel)
+    sayit_sdk_host::local_llm::take_vram_demoted_flag()
 }
 
 #[cfg(windows)]
 pub(crate) fn clear_local_llm_vram_demoted_flag() {
-    LOCAL_LLM_VRAM_DEMOTED.store(false, Ordering::Release);
+    let _ = sayit_sdk_host::local_llm::take_vram_demoted_flag();
+}
+
+#[allow(dead_code)]
+pub(crate) fn release_local_llm(plugin_id: Option<&str>) {
+    sayit_sdk_host::local_llm::release(plugin_id);
+}
+
+#[allow(dead_code)]
+pub(crate) fn release_local_llm_if_idle(plugin_id: &str) -> bool {
+    sayit_sdk_host::local_llm::release_if_idle(plugin_id)
+}
+
+#[allow(dead_code)]
+pub(crate) fn is_local_llm_busy() -> bool {
+    sayit_sdk_host::local_llm::is_busy()
+}
+
+#[allow(dead_code)]
+pub(crate) fn has_loaded_local_llm(plugin_id: &str) -> bool {
+    sayit_sdk_host::local_llm::has_loaded_plugin(plugin_id)
+}
+
+#[allow(dead_code)]
+pub(crate) fn local_llm_residency(
+    spec: &sayit_sdk_host::providers::plugin::LocalModelSpec,
+) -> sayit_sdk_host::providers::local_asr::cache::ResidencyStatus {
+    sayit_sdk_host::local_llm::residency(spec)
+}
+
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn reload_local_llm_resident_if_idle(
+    spec: sayit_sdk_host::providers::plugin::LocalModelSpec,
+    on_change: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> bool {
+    sayit_sdk_host::local_llm::reload_resident_if_idle_with_notifier(spec, on_change)
 }
 
 pub fn last_local_llm_load_stat() -> Option<LocalLlmLoadStat> {
-    LAST_LOCAL_LLM_LOAD.lock().ok().and_then(|g| g.clone())
+    let metrics = sayit_sdk_host::local_llm::diagnostic_metrics();
+    if let Some(load) = metrics.get("lastLoad").filter(|v| v.is_object()) {
+        let on_gpu = load["gpu"].as_bool().unwrap_or(false);
+        let device_name = load["gpuDevice"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| if on_gpu { "GPU".into() } else { "CPU".into() });
+        return Some(LocalLlmLoadStat {
+            model_name: load["pluginId"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("local-llm")
+                .to_owned(),
+            on_gpu,
+            device_name,
+            load_ms: load["loadMs"].as_u64().unwrap_or(0),
+            gpu_total_mb: load["gpuTotalMb"].as_u64().unwrap_or(0),
+            gpu_free_mb: load["gpuFreeMb"].as_u64().unwrap_or(0),
+        });
+    }
+    LAST_RAW_LLM_LOAD.lock().ok().and_then(|g| g.clone())
 }
 
 pub fn recent_local_llm_runs() -> Vec<LocalLlmRunStat> {
-    RECENT_LOCAL_LLM_RUNS
-        .lock()
-        .map(|g| g.iter().cloned().collect())
-        .unwrap_or_default()
+    let metrics = sayit_sdk_host::local_llm::diagnostic_metrics();
+    let Some(runs) = metrics.get("recentRuns").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    runs.iter()
+        .map(|run| LocalLlmRunStat {
+            prompt_ms: run["promptMs"].as_f64().unwrap_or(0.0),
+            prompt_evaluated: run["promptEvaluated"].as_u64().unwrap_or(0),
+            prompt_tokens: run["promptTokens"].as_u64().unwrap_or(0),
+            generate_ms: run["generateMs"].as_f64().unwrap_or(0.0),
+            output_tokens: run["outputTokens"].as_u64().unwrap_or(0),
+            forward_passes: run["forwardPasses"].as_u64().unwrap_or(0),
+            tokens_per_sec: run["tokensPerSec"].as_f64(),
+        })
+        .collect()
 }
 
-fn record_local_llm_load(model: &Path, reply: &Value, elapsed_ms: u64) {
-    let model_name = model
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("local-llm")
-        .to_owned();
-    let on_gpu = reply["gpu"].as_bool().unwrap_or(false);
-    let device_name = reply["gpuDevice"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| if on_gpu { "GPU".into() } else { "CPU".into() });
-    let load_ms = reply["loadMs"].as_u64().unwrap_or(elapsed_ms);
-    let gpu_total_mb = reply["gpuTotalMb"].as_u64().unwrap_or(0);
-    let gpu_free_mb = reply["gpuFreeMb"].as_u64().unwrap_or(0);
-    let gpu_local_used_mb = reply["gpuLocalUsedMb"].as_u64().unwrap_or(0);
-    let gpu_non_local_used_mb = reply["gpuNonLocalUsedMb"].as_u64().unwrap_or(0);
-    let vram_reserved_mb = reply["vramReservedMb"].as_u64().unwrap_or(0);
-    #[cfg(windows)]
-    LOCAL_LLM_VRAM_DEMOTED.store(false, Ordering::Release);
-    crate::dlog!(
-        "[local-llm] loaded {} gpu={} device={} loadMs={} local={}MB nonLocal={}MB reserved={}MB",
-        model_name,
-        on_gpu,
-        device_name,
-        load_ms,
-        gpu_local_used_mb,
-        gpu_non_local_used_mb,
-        vram_reserved_mb
-    );
-    if let Ok(mut guard) = LAST_LOCAL_LLM_LOAD.lock() {
-        *guard = Some(LocalLlmLoadStat {
-            model_name,
-            on_gpu,
-            device_name,
-            load_ms,
-            gpu_total_mb,
-            gpu_free_mb,
-        });
-    }
+struct CanonicalLlmHandle {
+    plugin_id: String,
 }
 
-fn record_local_llm_run(reply: &Value, elapsed_ms: u64) {
-    if reply["cancelled"] == true {
-        return;
-    }
-    #[cfg(windows)]
-    if reply["vramDemoted"].as_bool() == Some(true) {
-        LOCAL_LLM_VRAM_DEMOTED.store(true, Ordering::Release);
-        crate::dlog!(
-            "[local-llm] 检测到显存被系统换出到共享内存 (local={}MB, nonLocal={}MB)，空闲时将自动重建",
-            reply["gpuLocalUsedMb"].as_u64().unwrap_or(0),
-            reply["gpuNonLocalUsedMb"].as_u64().unwrap_or(0)
-        );
-        residency::notify_vram_demoted();
-    }
-    let output_tokens = reply["outputTokens"].as_u64().unwrap_or(0);
-    let generate_ms = reply["generateMs"].as_f64().unwrap_or(elapsed_ms as f64);
-    let prompt_ms = reply["promptMs"].as_f64().unwrap_or(0.0);
-    let prompt_evaluated = reply["promptEvaluated"].as_u64().unwrap_or(0);
-    let prompt_tokens = reply["promptTokens"].as_u64().unwrap_or(prompt_evaluated);
-    let forward_passes = reply["forwardPasses"].as_u64().unwrap_or(output_tokens);
-    let tokens_per_sec = reply["tokensPerSec"].as_f64().or_else(|| {
-        (output_tokens > 0 && generate_ms > 0.0)
-            .then(|| (output_tokens as f64) * 1000.0 / generate_ms)
-    });
-    if let Ok(mut guard) = RECENT_LOCAL_LLM_RUNS.lock() {
-        if guard.len() >= 10 {
-            guard.pop_front();
+impl CanonicalLlmHandle {
+    fn try_wait(&mut self) -> std::io::Result<Option<()>> {
+        if sayit_sdk_host::local_llm::has_loaded_plugin(&self.plugin_id) {
+            Ok(None)
+        } else {
+            Ok(Some(()))
         }
-        guard.push_back(LocalLlmRunStat {
-            prompt_ms,
-            prompt_evaluated,
-            prompt_tokens,
-            generate_ms,
-            output_tokens,
-            forward_passes,
-            tokens_per_sec,
-        });
     }
 }
 
 struct ModelProcess {
-    process: tokio::process::Child,
-    stdin: tokio::process::ChildStdin,
-    lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
-    id: u64,
-    #[cfg(windows)]
-    on_gpu: bool,
+    process: CanonicalLlmHandle,
+    spec: sayit_sdk_host::providers::plugin::LocalModelSpec,
+    resident_owned: bool,
 }
 
 impl Drop for ModelProcess {
     fn drop(&mut self) {
-        let _ = self.process.start_kill();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while std::time::Instant::now() < deadline {
-            match self.process.try_wait() {
-                Ok(Some(_)) | Err(_) => break,
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(15)),
-            }
+        if self.resident_owned {
+            sayit_sdk_host::local_llm::release(Some(&self.spec.plugin_id));
         }
     }
 }
@@ -4931,80 +5261,73 @@ impl Drop for ModelProcess {
 /// 确认换出时返回可随重建归还的当前 `gpuLocalUsedMb`，否则返回 `None` 并清零换出标记。
 #[cfg(windows)]
 pub(crate) fn probe_local_llm_vram_demoted(model: &Path) -> Option<u64> {
-    let Some(cell) = residency::TEXT.loaded(model) else {
-        LOCAL_LLM_VRAM_DEMOTED.store(false, Ordering::Release);
-        return None;
-    };
-    let Ok(rt) = model_runtime() else {
-        return None;
-    };
-    rt.block_on(async {
-        use tokio::io::AsyncWriteExt;
-        let Ok(mut lease) = cell.try_lock() else {
-            return None;
-        };
-        let Some(io) = lease.as_mut() else {
-            LOCAL_LLM_VRAM_DEMOTED.store(false, Ordering::Release);
-            return None;
-        };
-        if !io.on_gpu || !matches!(io.process.try_wait(), Ok(None)) {
-            LOCAL_LLM_VRAM_DEMOTED.store(false, Ordering::Release);
-            return None;
-        }
-        io.id += 1;
-        let req_id = io.id;
-        let req = format!("{{\"op\":\"health\",\"id\":{req_id}}}\n");
-        if io.stdin.write_all(req.as_bytes()).await.is_err() {
-            *lease = None;
-            LOCAL_LLM_VRAM_DEMOTED.store(false, Ordering::Release);
-            return None;
-        }
-        let Ok(Ok(Some(line))) =
-            tokio::time::timeout(Duration::from_millis(1_000), io.lines.next_line()).await
-        else {
-            // 未收齐 health 响应时断开脏连接，防止后续请求回复错位。
-            *lease = None;
-            LOCAL_LLM_VRAM_DEMOTED.store(false, Ordering::Release);
-            return None;
-        };
-        let Ok(reply) = serde_json::from_str::<Value>(&line) else {
-            *lease = None;
-            LOCAL_LLM_VRAM_DEMOTED.store(false, Ordering::Release);
-            return None;
-        };
-        if reply["id"].as_u64() != Some(req_id) {
-            *lease = None;
-            LOCAL_LLM_VRAM_DEMOTED.store(false, Ordering::Release);
-            return None;
-        }
-        if reply["vramDemoted"].as_bool() == Some(true) {
-            let local_used_mb = reply["gpuLocalUsedMb"].as_u64().unwrap_or(0);
-            crate::dlog!(
-                "[local-llm] 空闲巡检发现显存已换出到共享内存 (local={}MB, nonLocal={}MB)",
-                local_used_mb,
-                reply["gpuNonLocalUsedMb"].as_u64().unwrap_or(0)
-            );
-            return Some(local_used_mb);
-        }
-        LOCAL_LLM_VRAM_DEMOTED.store(false, Ordering::Release);
-        None
-    })
-}
-
-struct LocalModel<'a> {
-    lease: tokio::sync::OwnedMutexGuard<Option<ModelProcess>>,
-    cancel: &'a crate::cancellation::CancellationFlag,
-    ready: bool,
-}
-
-impl Drop for LocalModel<'_> {
-    fn drop(&mut self) {
-        // 未收齐回复的会话不能交给下一个请求，否则旧内容会串到新任务里；
-        // 已收齐回复或协议级取消成功（ready == true）的常驻进程予以保留。
-        if !self.ready {
-            self.lease.take();
-        }
+    if let Ok(rt) = model_runtime() {
+        sayit_sdk_host::configure_runtime_handle(rt.handle().clone());
     }
+    let plugin_id = residency::TEXT
+        .loaded(model)
+        .and_then(|cell| {
+            cell.try_lock()
+                .ok()
+                .and_then(|lease| lease.as_ref().map(|p| p.spec.plugin_id.clone()))
+        })
+        .or_else(|| resolve_spec_for_path(model).ok().map(|s| s.plugin_id))?;
+    sayit_sdk_host::local_llm::probe_vram_demoted_if_idle(&plugin_id)
+}
+
+fn parse_subtitle_optimize_head(head: &str) -> Option<(usize, bool, Vec<String>)> {
+    if !head.contains("<task>subtitle_optimize</task>") {
+        return None;
+    }
+    let width = extract_xml_tag(head, "max_width")?.trim().parse::<usize>().ok()?;
+    let strip = extract_xml_tag(head, "strip_punctuation")?.trim() == "yes";
+    let hotwords = extract_xml_tag(head, "hotwords")
+        .map(|raw| {
+            raw.split('、')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Some((width, strip, hotwords))
+}
+
+fn parse_trained_bench_scene(head: &str) -> Option<&'static str> {
+    if !head.starts_with("<|im_start|>system\n你是听写整理引擎：")
+        || !head.ends_with("<text>")
+        || head.contains("<task>")
+        || head.contains("<selection>")
+    {
+        return None;
+    }
+    let raw = extract_xml_tag(head, "scene")?.trim();
+    match raw {
+        "assistant" => Some("assistant"),
+        "code" => Some("code"),
+        "chat" => Some("chat"),
+        "writing" => Some("writing"),
+        "search" => Some("search"),
+        "general" => Some("general"),
+        _ => None,
+    }
+}
+
+fn extract_xml_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = text.find(&open)? + open.len();
+    let end = text[start..].find(&close)?;
+    Some(&text[start..start + end])
+}
+
+/// 面向未修改子模块（`residency.rs`、`optimize.rs`、`bench.rs`）的规范本地模型桥接句柄，
+/// 统一复用 `sayit_sdk_host::local_llm` 单一常驻进程，不再另起独立 `sayit-llm` 子进程。
+struct LocalModel<'a> {
+    _lease: tokio::sync::OwnedMutexGuard<Option<ModelProcess>>,
+    spec: sayit_sdk_host::providers::plugin::LocalModelSpec,
+    model_path: PathBuf,
+    cancel: &'a crate::cancellation::CancellationFlag,
 }
 
 impl<'a> LocalModel<'a> {
@@ -5012,131 +5335,49 @@ impl<'a> LocalModel<'a> {
         model: PathBuf,
         cancel: &'a crate::cancellation::CancellationFlag,
     ) -> Result<Self, String> {
-        use std::process::Stdio;
-        use tokio::io::{AsyncBufReadExt, BufReader};
+        let spec = resolve_spec_for_path(&model)?;
         let cell = residency::TEXT.get(&model, || Ok(Arc::new(tokio::sync::Mutex::new(None))))?;
+        let resident_owned = residency::TEXT
+            .loaded(&model)
+            .is_some_and(|c| Arc::ptr_eq(&c, &cell));
         let mut lease = tokio::select! {
             biased;
-            _=cancel.cancelled()=>return Err("已取消本地处理".into()),
-            lease=cell.lock_owned()=>lease,
+            _ = cancel.cancelled() => return Err("已取消本地处理".into()),
+            lease = cell.lock_owned() => lease,
         };
         if lease
             .as_mut()
             .is_some_and(|p| matches!(p.process.try_wait(), Ok(None)))
         {
             return Ok(Self {
-                lease,
+                _lease: lease,
+                spec,
+                model_path: model,
                 cancel,
-                ready: true,
             });
         }
-        let mut child = {
-            let _driver = model_runtime()?.enter();
-            let mut command = tokio::process::Command::new(engine_path()?);
-            #[cfg(windows)]
-            command.creation_flags(0x08000000);
-            command
-                .kill_on_drop(true)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| e.to_string())?
-        };
-        let stdin = child.stdin.take().ok_or("整理引擎未启动")?;
-        let lines = BufReader::new(child.stdout.take().ok_or("整理引擎没有输出")?).lines();
-        if let Some(stderr) = child.stderr.take()
-            && let Ok(rt) = model_runtime()
-        {
-            rt.spawn(async move {
-                let mut err_lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = err_lines.next_line().await {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        crate::dlog!("[local-llm] {}", redact_paths(trimmed));
-                    }
-                }
-            });
+        let spec_warm = spec.clone();
+        run_on_model_runtime(cancel, async move {
+            sayit_sdk_host::local_llm::prewarm(&spec_warm).await
+        })
+        .await?;
+        if resident_owned {
+            sayit_sdk_host::local_llm::clear_resident_if_different(&spec.plugin_id);
+            sayit_sdk_host::local_llm::set_resident_with_notifier(Some(spec.clone()), None);
         }
         *lease = Some(ModelProcess {
-            process: child,
-            stdin,
-            lines,
-            id: 0,
-            #[cfg(windows)]
-            on_gpu: false,
+            process: CanonicalLlmHandle {
+                plugin_id: spec.plugin_id.clone(),
+            },
+            spec: spec.clone(),
+            resident_owned,
         });
-        let mut client = Self {
-            lease,
+        Ok(Self {
+            _lease: lease,
+            spec,
+            model_path: model,
             cancel,
-            ready: false,
-        };
-        let load_started = Instant::now();
-        let load_reply = client
-            .exchange(json!({
-                "op": "load",
-                "model": model,
-                "gpu": true,
-                "threads": local_llm_threads(),
-                "contextTokens": 8192,
-                "draftTokens": LOCAL_LLM_DRAFT_TOKENS,
-            }))
-            .await?;
-        #[cfg(windows)]
-        if let Some(proc) = client.lease.as_mut() {
-            proc.on_gpu = load_reply["gpu"].as_bool().unwrap_or(false);
-        }
-        record_local_llm_load(&model, &load_reply, load_started.elapsed().as_millis() as u64);
-        Ok(client)
-    }
-
-    async fn exchange(&mut self, mut request: Value) -> Result<Value, String> {
-        use tokio::io::AsyncWriteExt;
-        self.ready = false;
-        let io = self.lease.as_mut().ok_or("整理引擎未启动")?;
-        io.id += 1;
-        let req_id = io.id;
-        request["id"] = json!(req_id);
-        io.stdin
-            .write_all(format!("{request}\n").as_bytes())
-            .await
-            .map_err(|e| e.to_string())?;
-        let line = tokio::select! {
-            biased;
-            _=self.cancel.cancelled()=>{
-                // 协议级取消并排空当前请求响应，避免误杀常驻 sayit-llm 子进程。
-                let cancel_msg = format!("{{\"op\":\"cancel\",\"target\":{req_id}}}\n");
-                if io.stdin.write_all(cancel_msg.as_bytes()).await.is_ok()
-                    && let Ok(Ok(Some(drained))) = tokio::time::timeout(
-                        Duration::from_millis(1500),
-                        io.lines.next_line(),
-                    )
-                    .await
-                    && serde_json::from_str::<Value>(&drained)
-                        .ok()
-                        .and_then(|v| v["id"].as_u64())
-                        == Some(req_id)
-                {
-                    self.ready = true;
-                }
-                return Err("已取消本地处理".into());
-            }
-            response=tokio::time::timeout(Duration::from_secs(90),io.lines.next_line())=>{
-                response
-                    .map_err(|_| "本地模型响应超时".to_owned())?
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| "本地模型进程已退出".to_owned())?
-            }
-        };
-        let reply: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-        if let Some(error) = reply["error"].as_str() {
-            return Err(error.to_owned());
-        }
-        if reply["id"].as_u64() != Some(req_id) {
-            return Err("本地模型响应序号不匹配".into());
-        }
-        self.ready = true;
-        Ok(reply)
+        })
     }
 
     async fn generate(
@@ -5146,23 +5387,29 @@ impl<'a> LocalModel<'a> {
         body: &str,
         tail: &str,
     ) -> Result<String, String> {
+        if let Some((max_width, strip_punctuation, hotwords)) = parse_subtitle_optimize_head(head) {
+            let spec = self.spec.clone();
+            let chunk = source.to_owned();
+            let out = run_on_model_runtime(self.cancel, async move {
+                sayit_sdk_host::local_llm::subtitle_optimize(
+                    &spec,
+                    &chunk,
+                    &hotwords,
+                    max_width,
+                    strip_punctuation,
+                )
+                .await
+            })
+            .await?;
+            if out.trim().is_empty() {
+                return Err("本地模型未返回文本".into());
+            }
+            return Ok(out);
+        }
         let reply = self.generate_reply(source, head, body, tail).await?;
         complete_text(&reply)
     }
-    async fn generate_speculative(
-        &mut self,
-        source: &str,
-        head: &str,
-        body: &str,
-        tail: &str,
-    ) -> Result<String, String> {
-        let started = Instant::now();
-        let reply = self
-            .exchange(json!({"op":"run","head":head,"body":body,"tail":tail,"source":source,"previous":"","maxTokens":MAX_OUTPUT_TOKENS,"speculative":true}))
-            .await?;
-        record_local_llm_run(&reply, started.elapsed().as_millis() as u64);
-        complete_text(&reply)
-    }
+
     async fn generate_reply(
         &mut self,
         source: &str,
@@ -5170,11 +5417,180 @@ impl<'a> LocalModel<'a> {
         body: &str,
         tail: &str,
     ) -> Result<Value, String> {
-        let started = Instant::now();
-        let reply = self.exchange(json!({"op":"run","head":head,"body":body,"tail":tail,"source":source,"previous":"","maxTokens":MAX_OUTPUT_TOKENS,"speculative":false})).await?;
-        record_local_llm_run(&reply, started.elapsed().as_millis() as u64);
-        Ok(reply)
+        if let Some(scene) = parse_trained_bench_scene(head) {
+            let mut input =
+                sayit_sdk_host::local_llm::PolishInput::new(scene, "", &[], "", "", source);
+            if tail.ends_with("<dictate>") && sayit_sdk_host::local_llm::supports_intent(&self.spec)
+            {
+                input = input
+                    .with_intent(true, "", "英文")
+                    .forcing(sayit_sdk_host::local_llm::Intent::Dictate);
+            }
+            let spec = self.spec.clone();
+            let started = Instant::now();
+            let polished = run_on_model_runtime(self.cancel, async move {
+                sayit_sdk_host::local_llm::polish(&spec, &input).await
+            })
+            .await?;
+            let elapsed_ms = started.elapsed().as_millis() as f64;
+            let metrics = sayit_sdk_host::local_llm::diagnostic_metrics();
+            let latest = metrics
+                .get("recentRuns")
+                .and_then(Value::as_array)
+                .and_then(|runs| runs.last());
+            let output_tokens = latest
+                .and_then(|r| r["outputTokens"].as_u64())
+                .filter(|&n| n > 0)
+                .unwrap_or_else(|| polished.text.chars().count().max(1) as u64);
+            let generate_ms = latest
+                .and_then(|r| r["generateMs"].as_f64())
+                .filter(|&ms| ms > 0.0)
+                .unwrap_or(elapsed_ms);
+            return Ok(json!({
+                "text": polished.text,
+                "outputTokens": output_tokens,
+                "generateMs": generate_ms,
+            }));
+        }
+        run_raw_local_prompt(
+            &self.spec,
+            &self.model_path,
+            source,
+            head,
+            body,
+            tail,
+            self.cancel,
+        )
+        .await
     }
+}
+
+/// 仅用于开发者任意 system prompt 测速与表达风格总结等非训练模板的原始本地补全：
+/// 短生命周期单次进程，结束后立即回收，不与 `sayit_sdk_host::local_llm` 常驻进程争抢显存。
+async fn run_raw_local_prompt(
+    spec: &sayit_sdk_host::providers::plugin::LocalModelSpec,
+    model_path: &Path,
+    source: &str,
+    head: &str,
+    body: &str,
+    tail: &str,
+    cancel: &crate::cancellation::CancellationFlag,
+) -> Result<Value, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消本地处理".into());
+    }
+    #[cfg(windows)]
+    if !std::env::var_os("SystemRoot").is_some_and(|root| {
+        PathBuf::from(root)
+            .join("System32")
+            .join("vulkan-1.dll")
+            .is_file()
+    }) {
+        return Err("这台电脑没有 Vulkan 运行库（通常随显卡驱动安装），本地整理模型无法运行".into());
+    }
+    if sayit_sdk_host::local_llm::has_loaded_plugin(&spec.plugin_id) {
+        let _ = sayit_sdk_host::local_llm::release_if_idle(&spec.plugin_id);
+    }
+    let engine = engine_path()?;
+    let model = model_path.to_path_buf();
+    let source = source.to_owned();
+    let head = head.to_owned();
+    let body = body.to_owned();
+    let tail = tail.to_owned();
+    run_on_model_runtime(cancel, async move {
+        use std::process::Stdio;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let mut command = tokio::process::Command::new(&engine);
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000);
+        let mut child = command
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("启动本地整理模型失败：{e}"))?;
+        let mut stdin = child.stdin.take().ok_or("整理引擎未启动")?;
+        let mut lines = BufReader::new(child.stdout.take().ok_or("整理引擎没有输出")?).lines();
+
+        let load_started = Instant::now();
+        let load_req = json!({
+            "id": 1,
+            "op": "load",
+            "model": model,
+            "gpu": true,
+            "threads": local_llm_threads(),
+            "contextTokens": 8192,
+            "draftTokens": LOCAL_LLM_DRAFT_TOKENS,
+        });
+        stdin
+            .write_all(format!("{load_req}\n").as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        stdin.flush().await.map_err(|e| e.to_string())?;
+        let load_line = tokio::time::timeout(Duration::from_secs(60), lines.next_line())
+            .await
+            .map_err(|_| "本地模型加载超时".to_owned())?
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "本地模型进程已退出".to_owned())?;
+        let load_reply: Value = serde_json::from_str(&load_line).map_err(|e| e.to_string())?;
+        if let Some(err) = load_reply["error"].as_str() {
+            return Err(err.to_owned());
+        }
+        if let Ok(mut guard) = LAST_RAW_LLM_LOAD.lock() {
+            let on_gpu = load_reply["gpu"].as_bool().unwrap_or(false);
+            *guard = Some(LocalLlmLoadStat {
+                model_name: model
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("local-llm")
+                    .to_owned(),
+                on_gpu,
+                device_name: load_reply["gpuDevice"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| if on_gpu { "GPU".into() } else { "CPU".into() }),
+                load_ms: load_reply["loadMs"]
+                    .as_u64()
+                    .unwrap_or(load_started.elapsed().as_millis() as u64),
+                gpu_total_mb: load_reply["gpuTotalMb"].as_u64().unwrap_or(0),
+                gpu_free_mb: load_reply["gpuFreeMb"].as_u64().unwrap_or(0),
+            });
+        }
+
+        let run_req = json!({
+            "id": 2,
+            "op": "run",
+            "head": head,
+            "body": body,
+            "tail": tail,
+            "source": source,
+            "previous": "",
+            "maxTokens": MAX_OUTPUT_TOKENS,
+            "speculative": false,
+        });
+        stdin
+            .write_all(format!("{run_req}\n").as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        stdin.flush().await.map_err(|e| e.to_string())?;
+        let run_line = tokio::time::timeout(Duration::from_secs(90), lines.next_line())
+            .await
+            .map_err(|_| "本地模型响应超时".to_owned())?
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "本地模型进程已退出".to_owned())?;
+        let reply: Value = serde_json::from_str(&run_line).map_err(|e| e.to_string())?;
+        if let Some(err) = reply["error"].as_str() {
+            return Err(err.to_owned());
+        }
+        #[cfg(windows)]
+        if reply["vramDemoted"].as_bool() == Some(true) {
+            residency::notify_vram_demoted();
+        }
+        Ok(reply)
+    })
+    .await
 }
 
 const MAX_OUTPUT_TOKENS: u64 = 2048;
@@ -5202,13 +5618,14 @@ pub(crate) fn complete_local_prompt(
     user: &str,
     cancel: &Arc<crate::cancellation::CancellationFlag>,
 ) -> Result<String, String> {
-    let (model, _) = llm_model_for_task(p, None)?;
+    let (spec, _) = llm_spec_for_task(p, None)?;
+    let model = spec_model_file(&spec)?;
     let runtime = local_runtime()?;
     let head = format!("<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n");
     let tail = "<|im_end|>\n<|im_start|>assistant\n".to_owned();
     runtime.block_on(async {
-        let mut client = LocalModel::open(model, cancel).await?;
-        client.generate(user, &head, user, &tail).await
+        let reply = run_raw_local_prompt(&spec, &model, user, &head, user, &tail, cancel).await?;
+        complete_text(&reply)
     })
 }
 
@@ -5607,5 +6024,81 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn local_llm_spec_for_maps_manifest_legacy_and_rejects_disabled_or_missing() {
+        let dir = std::env::temp_dir().join(format!("sayit-spec-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let manifest = Package::Text(Polish::Balanced).manifest();
+        let current = spec_from_manifest_and_dir(manifest, dir.clone(), "local-polish-4b", false);
+        assert_eq!(current.plugin_id, manifest.id);
+        assert_eq!(current.manifest_version, manifest.version);
+        assert_eq!(current.engine, sayit_sdk_host::local_llm::ENGINE);
+        assert_eq!(current.model_dir, dir);
+        assert!(sayit_sdk_host::local_llm::supports_intent(&current));
+        assert!(sayit_sdk_host::local_llm::supports_adaptive_think(&current));
+        assert!(sayit_sdk_host::local_llm::supports_tasks(&current));
+        assert!(!current.files.is_empty());
+
+        let legacy = spec_from_manifest_and_dir(manifest, dir.clone(), "local-polish-4b", true);
+        assert_eq!(legacy.params["model"].as_str(), Some(LEGACY_POLISH_4B_FILE));
+        assert!(!sayit_sdk_host::local_llm::supports_intent(&legacy));
+        assert!(!sayit_sdk_host::local_llm::supports_adaptive_think(&legacy));
+        assert!(!sayit_sdk_host::local_llm::supports_tasks(&legacy));
+
+        let mut prefs = Preferences::default();
+        prefs.models = dir.to_string_lossy().into_owned();
+        let err_missing = local_llm_spec_for(&prefs, Some(Polish::Balanced)).unwrap_err();
+        assert!(err_missing.contains(Polish::Balanced.label()));
+
+        prefs.local_model_modes.insert(
+            manifest.id.clone(),
+            crate::application::LocalModelMode::Off,
+        );
+        let err_disabled = local_llm_spec_for(&prefs, Some(Polish::Balanced)).unwrap_err();
+        assert!(err_disabled.contains("已停用"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resolve_llm_engine_path_and_local_runtime_handle_are_valid() {
+        let path = resolve_llm_engine_path();
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .expect("sayit-llm 文件名有效");
+        assert!(name.starts_with("sayit-llm"), "unexpected engine name: {name}");
+        assert!(name.ends_with(std::env::consts::EXE_SUFFIX));
+
+        let handle = local_runtime_handle().expect("长寿命 Tokio 运行时句柄应可用");
+        assert_eq!(handle.block_on(async { 42usize }), 42);
+    }
+
+    #[test]
+    fn canonical_bridge_parsers_roundtrip_subtitle_optimize_and_trained_bench_prompts() {
+        let (head, _, _) =
+            prompt::subtitle_optimize_prompt("第一句", &["Rust".into(), "Vulkan".into()], 22, true);
+        assert_eq!(
+            parse_subtitle_optimize_head(&head),
+            Some((22, true, vec!["Rust".into(), "Vulkan".into()]))
+        );
+        let (bench_head, _) = prompt::PolishInput {
+            scene: "code",
+            level: "",
+            hotwords: vec![],
+            note: String::new(),
+            screen: String::new(),
+            intent: None,
+            text: "测试".into(),
+        }
+        .prompt();
+        assert_eq!(parse_trained_bench_scene(&bench_head), Some("code"));
+        assert_eq!(
+            parse_trained_bench_scene("<|im_start|>system\n你是写作助手<|im_end|>\n<|im_start|>user\n"),
+            None
+        );
     }
 }

@@ -57,6 +57,9 @@ mod ocr_layout;
 #[path = "../../src-tauri/src/active_app_context/screen_capture.rs"]
 #[allow(dead_code)]
 mod screen_capture;
+#[cfg(windows)]
+#[path = "context_probe.rs"]
+pub(crate) mod probe;
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Permission {
@@ -952,50 +955,566 @@ fn blocks_to_window_text(blocks: Vec<crate::ocr::OcrTextBlock>) -> Option<String
 }
 
 #[cfg(windows)]
+const WINDOWS_NATIVE_TEXT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(800);
+
+#[cfg(windows)]
+enum WindowsNativeRead {
+    Captured {
+        native: NativeWindowContext,
+        source: String,
+        diagnostics: Vec<String>,
+    },
+    Sensitive,
+}
+
+/// 统一执行 Windows 原生正文读取：优先经独立子进程 `context-probe.exe` 读取 IA2/UIA/Win32/Office/MSAA
+/// 深度文本（解决 Electron/Chromium/微信/飞书等控件树读不到正文的问题），在探针缺失、超时或未读到正文时
+/// 回退至进程内 UIA，并严格守住密码框 fail-closed 拦截。
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn read_windows_native_context(
+    hwnd: isize,
+    pid: u32,
+    app_name: String,
+    window_title: String,
+    cursor: Option<(i32, i32)>,
+    max_chars: usize,
+    deadline: std::time::Instant,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> WindowsNativeRead {
+    use std::sync::atomic::Ordering;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow;
+
+    let mut native = NativeWindowContext {
+        app_name,
+        window_title,
+        ..Default::default()
+    };
+    let mut diagnostics = Vec::new();
+    let mut source = String::new();
+
+    if hwnd == 0 || cancel.load(Ordering::Acquire) {
+        return WindowsNativeRead::Captured {
+            native,
+            source,
+            diagnostics,
+        };
+    }
+    if unsafe { IsHungAppWindow(HWND(hwnd as *mut _)).as_bool() } {
+        diagnostics.push("目标窗口无响应，已跳过原生正文读取".into());
+        return WindowsNativeRead::Captured {
+            native,
+            source,
+            diagnostics,
+        };
+    }
+
+    let mut need_uia_fallback = false;
+    match probe::capture(hwnd, pid, cursor, max_chars, deadline, cancel) {
+        probe::ProbeOutcome::Sensitive => return WindowsNativeRead::Sensitive,
+        probe::ProbeOutcome::Captured(data) => {
+            source = probe::source_label(&data.source).to_owned();
+            native.selected_text = data.selected_text;
+            native.focused_text = data.focused_text;
+            native.caret_context = data.caret_context;
+            native.visible_text = data.visible_text;
+            native.document_text = data.document_text;
+            diagnostics.extend(data.diagnostics);
+        }
+        probe::ProbeOutcome::Empty(data) => {
+            diagnostics.extend(data.diagnostics);
+            need_uia_fallback = true;
+        }
+        probe::ProbeOutcome::TimedOut => {
+            diagnostics.push("原生文本探针超时，尝试 UIA 轻量回退".into());
+            need_uia_fallback = true;
+        }
+        probe::ProbeOutcome::Unavailable(reason) => {
+            diagnostics.push(reason);
+            need_uia_fallback = true;
+        }
+    }
+
+    if need_uia_fallback && !cancel.load(Ordering::Acquire) {
+        match crate::delivery::focused_target_is_password(hwnd) {
+            Ok(true) => return WindowsNativeRead::Sensitive,
+            Ok(false) => {
+                let (selected_text, focused_text, caret_context, document) =
+                    crate::delivery::read_debug_uia_sections(hwnd);
+                native.selected_text = selected_text;
+                native.focused_text = focused_text;
+                native.caret_context = caret_context;
+                native.document_text = if document.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![document]
+                };
+                if native.has_body_content() {
+                    source = "UIA".into();
+                }
+            }
+            Err(err) => {
+                diagnostics.push(format!("UIA 回退跳过：{err}"));
+            }
+        }
+    }
+
+    WindowsNativeRead::Captured {
+        native,
+        source,
+        diagnostics,
+    }
+}
+
+#[cfg(windows)]
+fn truncate_to_budget(raw: &str, remaining: &mut usize) -> String {
+    if *remaining == 0 {
+        return String::new();
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let redacted = redact::redact_sensitive_text(trimmed);
+    let count = redacted.chars().count();
+    if count <= *remaining {
+        *remaining -= count;
+        redacted
+    } else {
+        let take = *remaining;
+        *remaining = 0;
+        redacted.chars().take(take).collect()
+    }
+}
+
+/// 供 `NativeScreenContextProvider`（Windows TSF 输入法）调用的屏幕上下文采集入口：
+/// - `use_ocr == false`：通过 `context-probe.exe`（IA2/UIA/Win32/Office/MSAA）+ UIA 回退采集原生结构化文本；
+/// - `use_ocr == true`：截图并调用本地 PPOCR，将脱敏后的 OCR 行写入 `ocr_text`（供 `CapturedActiveAppContext::with_ocr` 合并去重）。
+/// 两条路径均严格遵守 `blocked_apps`、内置敏感密码管理器名单、密码框 fail-closed 拦截与取消标记。
+#[cfg(windows)]
+pub(crate) fn capture_ime_context(
+    target: sayit_sdk_host::ActivationTarget,
+    blocked_apps: &[String],
+    use_ocr: bool,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> sayit_sdk_host::CapturedActiveAppContext {
+    use sayit_sdk_host::{CaptureStatus, CapturedActiveAppContext};
+    use std::sync::atomic::Ordering;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
+    };
+
+    if cancel.load(Ordering::Acquire) {
+        return CapturedActiveAppContext {
+            status: CaptureStatus::TimedOut,
+            ..Default::default()
+        };
+    }
+    if target.window_handle == 0
+        || target.process_id == 0
+        || target.process_id == std::process::id()
+    {
+        return CapturedActiveAppContext {
+            status: CaptureStatus::Empty,
+            ..Default::default()
+        };
+    }
+    let hwnd = HWND(target.window_handle as *mut _);
+    if !unsafe { IsWindow(hwnd).as_bool() } {
+        return CapturedActiveAppContext {
+            status: CaptureStatus::Empty,
+            ..Default::default()
+        };
+    }
+
+    let (real_pid, process_name) = resolve_window_pid_and_name(hwnd);
+    let effective_pid = if real_pid != 0 {
+        real_pid
+    } else {
+        target.process_id
+    };
+    let friendly = crate::delivery::windows_process_friendly_name(effective_pid);
+    let app_name = friendly
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            std::path::Path::new(&process_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| process_name.clone());
+
+    if effective_pid == std::process::id() {
+        return CapturedActiveAppContext {
+            status: CaptureStatus::Empty,
+            app_name,
+            process_name,
+            ..Default::default()
+        };
+    }
+
+    let is_blocked_target = process_name.trim().is_empty()
+        || sensitive(&process_name)
+        || blocked::is_blocked_app_name(&process_name, blocked_apps)
+        || (!app_name.trim().is_empty()
+            && (sensitive(&app_name) || blocked::is_blocked_app_name(&app_name, blocked_apps)))
+        || friendly
+            .as_deref()
+            .is_some_and(|f| sensitive(f) || blocked::is_blocked_app_name(f, blocked_apps));
+    if is_blocked_target {
+        return CapturedActiveAppContext {
+            status: CaptureStatus::Blocked,
+            app_name,
+            process_name,
+            window_title: None,
+            ..Default::default()
+        };
+    }
+
+    let raw_title = window_title_of(target.window_handle);
+    let window_title = (!raw_title.trim().is_empty())
+        .then(|| redact::redact_sensitive_text(raw_title.trim()));
+
+    if unsafe { IsHungAppWindow(hwnd).as_bool() } {
+        return CapturedActiveAppContext {
+            status: CaptureStatus::Failed,
+            app_name,
+            process_name,
+            window_title,
+            ..Default::default()
+        };
+    }
+
+    if !use_ocr {
+        let deadline = std::time::Instant::now() + WINDOWS_NATIVE_TEXT_TIMEOUT;
+        let native = match read_windows_native_context(
+            target.window_handle,
+            effective_pid,
+            app_name.clone(),
+            window_title.clone().unwrap_or_default(),
+            target.cursor_position,
+            blocked::DEFAULT_MAX_CHARS,
+            deadline,
+            cancel.as_ref(),
+        ) {
+            WindowsNativeRead::Sensitive => {
+                return CapturedActiveAppContext {
+                    status: CaptureStatus::Sensitive,
+                    app_name,
+                    process_name,
+                    window_title: None,
+                    ..Default::default()
+                };
+            }
+            WindowsNativeRead::Captured { native, .. } => native,
+        };
+        if cancel.load(Ordering::Acquire) {
+            return CapturedActiveAppContext {
+                status: CaptureStatus::TimedOut,
+                app_name,
+                process_name,
+                window_title,
+                ..Default::default()
+            };
+        }
+        let mut budget = blocked::DEFAULT_MAX_CHARS;
+        let selected_text = {
+            let s = truncate_to_budget(&native.selected_text, &mut budget);
+            (!s.is_empty()).then_some(s)
+        };
+        let focused_text = {
+            let s = truncate_to_budget(&native.focused_text, &mut budget);
+            (!s.is_empty()).then_some(s)
+        };
+        let caret_context = {
+            let s = truncate_to_budget(&native.caret_context, &mut budget);
+            (!s.is_empty()).then_some(s)
+        };
+        let visible_text: Vec<String> = native
+            .visible_text
+            .iter()
+            .filter_map(|line| {
+                let s = truncate_to_budget(line, &mut budget);
+                (!s.is_empty()).then_some(s)
+            })
+            .collect();
+        let document_text: Vec<String> = native
+            .document_text
+            .iter()
+            .filter_map(|line| {
+                let s = truncate_to_budget(line, &mut budget);
+                (!s.is_empty()).then_some(s)
+            })
+            .collect();
+        let has_any = selected_text.is_some()
+            || focused_text.is_some()
+            || caret_context.is_some()
+            || !visible_text.is_empty()
+            || !document_text.is_empty()
+            || !app_name.is_empty()
+            || window_title.is_some();
+        return CapturedActiveAppContext {
+            status: if has_any {
+                CaptureStatus::Captured
+            } else {
+                CaptureStatus::Empty
+            },
+            app_name,
+            process_name,
+            window_title,
+            selected_text,
+            focused_text,
+            caret_context,
+            visible_text,
+            document_text,
+            ocr_text: Vec::new(),
+        };
+    }
+
+    // OCR 补全路径：先做 fail-closed 密码框核验，再检查窗口可见性与取消标记后截图识别。
+    match crate::delivery::focused_target_is_password(target.window_handle) {
+        Ok(true) => {
+            return CapturedActiveAppContext {
+                status: CaptureStatus::Sensitive,
+                app_name,
+                process_name,
+                window_title: None,
+                ..Default::default()
+            };
+        }
+        Ok(false) => {}
+        Err(_) => {
+            return CapturedActiveAppContext {
+                status: CaptureStatus::Failed,
+                app_name,
+                process_name,
+                window_title,
+                ..Default::default()
+            };
+        }
+    }
+    if cancel.load(Ordering::Acquire) {
+        return CapturedActiveAppContext {
+            status: CaptureStatus::TimedOut,
+            app_name,
+            process_name,
+            window_title,
+            ..Default::default()
+        };
+    }
+    if !unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() } {
+        return CapturedActiveAppContext {
+            status: CaptureStatus::Empty,
+            app_name,
+            process_name,
+            window_title,
+            ..Default::default()
+        };
+    }
+    let captured = match screen_capture::capture_window_with_policy(
+        target.window_handle,
+        None,
+        None,
+        true,
+    ) {
+        Ok(c) => c,
+        Err(_) => {
+            return CapturedActiveAppContext {
+                status: CaptureStatus::Failed,
+                app_name,
+                process_name,
+                window_title,
+                ..Default::default()
+            };
+        }
+    };
+    if cancel.load(Ordering::Acquire) {
+        return CapturedActiveAppContext {
+            status: CaptureStatus::TimedOut,
+            app_name,
+            process_name,
+            window_title,
+            ..Default::default()
+        };
+    }
+    let blocks = match crate::ocr::recognize(&captured.image) {
+        Ok(b) => b,
+        Err(_) => {
+            return CapturedActiveAppContext {
+                status: CaptureStatus::Failed,
+                app_name,
+                process_name,
+                window_title,
+                ..Default::default()
+            };
+        }
+    };
+    if cancel.load(Ordering::Acquire) {
+        return CapturedActiveAppContext {
+            status: CaptureStatus::TimedOut,
+            app_name,
+            process_name,
+            window_title,
+            ..Default::default()
+        };
+    }
+    let mut budget = blocked::DEFAULT_MAX_CHARS;
+    let ocr_text: Vec<String> = blocks_to_ocr_lines(blocks)
+        .into_iter()
+        .filter_map(|line| {
+            let s = truncate_to_budget(&line, &mut budget);
+            (!s.is_empty()).then_some(s)
+        })
+        .collect();
+    CapturedActiveAppContext {
+        status: if ocr_text.is_empty() {
+            CaptureStatus::Empty
+        } else {
+            CaptureStatus::Captured
+        },
+        app_name,
+        process_name,
+        window_title,
+        ocr_text,
+        ..Default::default()
+    }
+}
+
+#[cfg(windows)]
+fn with_probe_cancel_flag<R>(
+    cancel: &crate::cancellation::CancellationFlag,
+    f: impl FnOnce(&std::sync::atomic::AtomicBool) -> R,
+) -> R {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let probe_cancel = AtomicBool::new(cancel.load(Ordering::Acquire));
+    if probe_cancel.load(Ordering::Acquire) {
+        return f(&probe_cancel);
+    }
+    let done = AtomicBool::new(false);
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    std::thread::scope(|scope| {
+        let done_ref = &done;
+        let probe_ref = &probe_cancel;
+        scope.spawn(move || {
+            let mt_handle = crate::engine::local_runtime_handle()
+                .filter(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+            if let Some(handle) = mt_handle {
+                handle.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = done_rx => {}
+                        _ = cancel.cancelled() => probe_ref.store(true, Ordering::Release),
+                    }
+                });
+            } else {
+                while !done_ref.load(Ordering::Acquire) {
+                    if cancel.load(Ordering::Acquire) {
+                        probe_ref.store(true, Ordering::Release);
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        });
+        struct FinishGuard<'a> {
+            done: &'a AtomicBool,
+            tx: Option<tokio::sync::oneshot::Sender<()>>,
+        }
+        impl Drop for FinishGuard<'_> {
+            fn drop(&mut self) {
+                self.done.store(true, Ordering::Release);
+                if let Some(tx) = self.tx.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let _guard = FinishGuard {
+            done: &done,
+            tx: Some(done_tx),
+        };
+        f(&probe_cancel)
+    })
+}
+
+#[cfg(windows)]
 pub(crate) fn capture_or_recognize_window(
     hwnd: isize,
     app: &str,
     defer_plugin: bool,
     valid: impl Fn() -> bool,
 ) -> Result<WindowOcrStage, &'static str> {
+    let never = crate::cancellation::CancellationFlag::new(false);
+    capture_or_recognize_window_cancellable(hwnd, app, defer_plugin, &never, valid)
+}
+
+#[cfg(windows)]
+pub(crate) fn capture_or_recognize_window_cancellable(
+    hwnd: isize,
+    app: &str,
+    defer_plugin: bool,
+    cancel: &crate::cancellation::CancellationFlag,
+    valid: impl Fn() -> bool,
+) -> Result<WindowOcrStage, &'static str> {
+    use std::sync::atomic::Ordering;
+    if cancel.load(Ordering::Acquire) {
+        return Ok(WindowOcrStage::Ready(None));
+    }
     let Some(target) = screen_target_from_hwnd(hwnd, None) else {
         return Ok(WindowOcrStage::Ready(None));
     };
-    if !target.app_name.eq_ignore_ascii_case(app) || !valid() {
+    if !target.app_name.eq_ignore_ascii_case(app) || cancel.load(Ordering::Acquire) || !valid() {
         return Ok(WindowOcrStage::Ready(None));
     }
-    // 对齐正式版 active_app_context/mod.rs：始终先读取 UIA 原生结构化文本，仅在不足 200 字时截图并 OCR 补充。
+    // 对齐正式版 active_app_context/windows.rs：优先通过 context-probe.exe（IA2/UIA）读取结构化正文，
+    // 仅在探针不可用或未读到时回退进程内 UIA，且只在原生正文不足 200 字时截图并 OCR 补充。
     let window_title = window_title_of(hwnd);
-    let (selected_text, focused_text, caret_context, document) =
-        crate::delivery::read_debug_uia_sections(hwnd);
-    let native = NativeWindowContext {
-        app_name: target.app_name.clone(),
-        window_title,
-        selected_text,
-        focused_text,
-        caret_context,
-        visible_text: Vec::new(),
-        document_text: if document.trim().is_empty() {
-            Vec::new()
-        } else {
-            vec![document]
-        },
+    let deadline = std::time::Instant::now() + WINDOWS_NATIVE_TEXT_TIMEOUT;
+    let native = match with_probe_cancel_flag(cancel, |probe_cancel| {
+        read_windows_native_context(
+            hwnd,
+            target.pid,
+            target.app_name.clone(),
+            window_title,
+            target.cursor,
+            blocked::DEFAULT_MAX_CHARS,
+            deadline,
+            probe_cancel,
+        )
+    }) {
+        WindowsNativeRead::Sensitive => return Ok(WindowOcrStage::Ready(None)),
+        WindowsNativeRead::Captured { native, .. } => native,
     };
+    if cancel.load(Ordering::Acquire) || !valid() {
+        return Ok(WindowOcrStage::Ready(None));
+    }
     if !native.needs_ocr_supplement() {
         return Ok(WindowOcrStage::Ready(
-            native.format_non_empty(&[]).filter(|_| valid()),
+            native
+                .format_non_empty(&[])
+                .filter(|_| !cancel.load(Ordering::Acquire) && valid()),
         ));
     }
     let captured = match screen_capture::capture_window_with_policy(hwnd, None, None, true) {
         Ok(c) => c,
         Err(_) => {
-            if let Some(fallback) = native.format_non_empty(&[]).filter(|_| valid()) {
+            if let Some(fallback) = native
+                .format_non_empty(&[])
+                .filter(|_| !cancel.load(Ordering::Acquire) && valid())
+            {
                 return Ok(WindowOcrStage::Ready(Some(fallback)));
             }
             return Err("无法读取当前窗口，已跳过看屏识词");
         }
     };
-    if !valid() || screen_target_from_hwnd(hwnd, None).as_ref() != Some(&target) {
+    if cancel.load(Ordering::Acquire)
+        || !valid()
+        || screen_target_from_hwnd(hwnd, None).as_ref() != Some(&target)
+    {
         return Ok(WindowOcrStage::Ready(None));
     }
     if defer_plugin {
@@ -1007,14 +1526,19 @@ pub(crate) fn capture_or_recognize_window(
     let ocr_lines = match crate::ocr::recognize(&captured.image) {
         Ok(blocks) => blocks_to_ocr_lines(blocks),
         Err(_) => {
-            if let Some(fallback) = native.format_non_empty(&[]).filter(|_| valid()) {
+            if let Some(fallback) = native
+                .format_non_empty(&[])
+                .filter(|_| !cancel.load(Ordering::Acquire) && valid())
+            {
                 return Ok(WindowOcrStage::Ready(Some(fallback)));
             }
             return Err("内置文字识别失败，请检查模型与服务中的屏幕文字");
         }
     };
     Ok(WindowOcrStage::Ready(
-        native.format_non_empty(&ocr_lines).filter(|_| valid()),
+        native
+            .format_non_empty(&ocr_lines)
+            .filter(|_| !cancel.load(Ordering::Acquire) && valid()),
     ))
 }
 
@@ -1363,12 +1887,41 @@ pub(crate) fn debug_capture_window(
     };
     out.window_title = clean(window_title);
     let uia_start = std::time::Instant::now();
-    let (sel, foc, caret, doc) = crate::delivery::read_debug_uia_sections(hwnd);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let (native, native_source, native_diags) = match read_windows_native_context(
+        hwnd,
+        pid,
+        app_name.clone(),
+        out.window_title.clone(),
+        None,
+        blocked::DEFAULT_MAX_CHARS,
+        std::time::Instant::now() + WINDOWS_NATIVE_TEXT_TIMEOUT,
+        &cancel,
+    ) {
+        WindowsNativeRead::Sensitive => {
+            out.sensitive_blocked = true;
+            out.status = "sensitive".into();
+            out.source = "敏感保护已拦截".into();
+            out.diagnostics.push("原生探针检测到受保护密码控件".into());
+            out.uia_ms = uia_start.elapsed().as_millis();
+            out.total_ms = started.elapsed().as_millis();
+            return Ok(out);
+        }
+        WindowsNativeRead::Captured {
+            native,
+            source,
+            diagnostics,
+        } => (native, source, diagnostics),
+    };
     out.uia_ms = uia_start.elapsed().as_millis();
-    out.selected_text = clean(sel);
-    out.focused_text = clean(foc);
-    out.caret_context = clean(caret);
-    out.document_text = clean(doc);
+    out.selected_text = clean(native.selected_text.clone());
+    out.focused_text = clean(native.focused_text.clone());
+    out.caret_context = clean(native.caret_context.clone());
+    let mut doc_parts = native.document_text.clone();
+    if !native.visible_text.is_empty() {
+        doc_parts.extend(native.visible_text.clone());
+    }
+    out.document_text = clean(doc_parts.join("\n"));
 
     let cap_start = std::time::Instant::now();
     let side = max_side.clamp(800, 4000);
@@ -1380,14 +1933,22 @@ pub(crate) fn debug_capture_window(
     out.capture_ms = cap_start.elapsed().as_millis();
     out.screenshot_width = captured.image.width();
     out.screenshot_height = captured.image.height();
+    let native_label = if native_source.is_empty() {
+        "UIA"
+    } else {
+        native_source.as_str()
+    };
     out.diagnostics.push(format!(
-        "UIA 读取耗时 {} ms（选区 {} 字 / 焦点 {} 字 / 光标 {} 字 / 文档 {} 字）",
+        "{native_label} 读取耗时 {} ms（选区 {} 字 / 焦点 {} 字 / 光标 {} 字 / 文档 {} 字）",
         out.uia_ms,
         out.selected_text.chars().count(),
         out.focused_text.chars().count(),
         out.caret_context.chars().count(),
         out.document_text.chars().count(),
     ));
+    for diag in native_diags {
+        out.diagnostics.push(format!("探针：{diag}"));
+    }
     out.diagnostics.push(format!(
         "窗口截图 {}×{}（长边上限 {}）耗时 {} ms",
         out.screenshot_width, out.screenshot_height, side, out.capture_ms
@@ -1397,8 +1958,8 @@ pub(crate) fn debug_capture_window(
     let effective_ocr = ocr_override
         .map(str::trim)
         .unwrap_or(prefs.ocr_model.trim());
-    let mut source_label = if !out.focused_text.is_empty() || !out.selected_text.is_empty() {
-        "UIA + ".to_owned()
+    let mut source_label = if native.has_body_content() {
+        format!("{native_label} + ")
     } else {
         String::new()
     };
@@ -1410,11 +1971,12 @@ pub(crate) fn debug_capture_window(
         .map(|c| c.label)
         .unwrap_or_else(|| effective_ocr.to_owned());
     let cred_dir = crate::services::directory();
+    let ocr_cancel = crate::cancellation::CancellationFlag::new(false);
     let (blocks, model_init_ms, ocr_ms) = if !effective_ocr.is_empty()
-        && let Ok(Some(spec)) = eff_prefs.selected_plugin_ocr(cred_dir.as_deref())
+        && let Ok(Some(spec)) =
+            eff_prefs.selected_plugin_ocr_cancellable(cred_dir.as_deref(), &ocr_cancel)
     {
-        let cancel = crate::cancellation::CancellationFlag::new(false);
-        match crate::engine::cloud::recognize_plugin_ocr(&spec, &captured.image, &cancel) {
+        match crate::engine::cloud::recognize_plugin_ocr(&spec, &captured.image, &ocr_cancel) {
             Ok(b) => {
                 source_label.push_str(&plugin_label);
                 (b, 0, ocr_start.elapsed().as_millis())
@@ -1770,10 +2332,26 @@ pub(crate) fn capture_or_recognize_window(
     defer_plugin: bool,
     valid: impl Fn() -> bool,
 ) -> Result<WindowOcrStage, &'static str> {
+    let never = crate::cancellation::CancellationFlag::new(false);
+    capture_or_recognize_window_cancellable(window_id_raw, app, defer_plugin, &never, valid)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn capture_or_recognize_window_cancellable(
+    window_id_raw: isize,
+    app: &str,
+    defer_plugin: bool,
+    cancel: &crate::cancellation::CancellationFlag,
+    valid: impl Fn() -> bool,
+) -> Result<WindowOcrStage, &'static str> {
+    use std::sync::atomic::Ordering;
+    if cancel.load(Ordering::Acquire) {
+        return Ok(WindowOcrStage::Ready(None));
+    }
     let Some(target) = screen_target_from_hwnd(window_id_raw, None) else {
         return Ok(WindowOcrStage::Ready(None));
     };
-    if !target.app_name.eq_ignore_ascii_case(app) || !valid() {
+    if !target.app_name.eq_ignore_ascii_case(app) || cancel.load(Ordering::Acquire) || !valid() {
         return Ok(WindowOcrStage::Ready(None));
     }
     let Ok(wid) = u32::try_from(window_id_raw) else {
@@ -1800,21 +2378,32 @@ pub(crate) fn capture_or_recognize_window(
         native.visible_text = ax.visible_text;
         native.document_text = ax.document_text;
     }
+    if cancel.load(Ordering::Acquire) || !valid() {
+        return Ok(WindowOcrStage::Ready(None));
+    }
     if !native.needs_ocr_supplement() {
         return Ok(WindowOcrStage::Ready(
-            native.format_non_empty(&[]).filter(|_| valid()),
+            native
+                .format_non_empty(&[])
+                .filter(|_| !cancel.load(Ordering::Acquire) && valid()),
         ));
     }
     let cap = match crate::macos_native::capture_window(wid, model::DEFAULT_MAX_CAPTURE_SIDE) {
         Ok(c) => c,
         Err(_) => {
-            if let Some(fallback) = native.format_non_empty(&[]).filter(|_| valid()) {
+            if let Some(fallback) = native
+                .format_non_empty(&[])
+                .filter(|_| !cancel.load(Ordering::Acquire) && valid())
+            {
                 return Ok(WindowOcrStage::Ready(Some(fallback)));
             }
             return Err("无法读取当前窗口，已跳过看屏识词");
         }
     };
-    if !valid() || screen_target_from_hwnd(window_id_raw, None).as_ref() != Some(&target) {
+    if cancel.load(Ordering::Acquire)
+        || !valid()
+        || screen_target_from_hwnd(window_id_raw, None).as_ref() != Some(&target)
+    {
         return Ok(WindowOcrStage::Ready(None));
     }
     if defer_plugin {
@@ -1825,14 +2414,19 @@ pub(crate) fn capture_or_recognize_window(
     let ocr_lines = match crate::ocr::recognize_png(&cap.png) {
         Ok(blocks) => blocks_to_ocr_lines(blocks),
         Err(_) => {
-            if let Some(fallback) = native.format_non_empty(&[]).filter(|_| valid()) {
+            if let Some(fallback) = native
+                .format_non_empty(&[])
+                .filter(|_| !cancel.load(Ordering::Acquire) && valid())
+            {
                 return Ok(WindowOcrStage::Ready(Some(fallback)));
             }
             return Err("Apple Vision 识别失败，请检查屏幕录制权限");
         }
     };
     Ok(WindowOcrStage::Ready(
-        native.format_non_empty(&ocr_lines).filter(|_| valid()),
+        native
+            .format_non_empty(&ocr_lines)
+            .filter(|_| !cancel.load(Ordering::Acquire) && valid()),
     ))
 }
 
@@ -1947,11 +2541,12 @@ pub(crate) fn debug_capture_window(
         .map(|c| c.label)
         .unwrap_or_else(|| effective_ocr.to_owned());
     let cred_dir = crate::services::directory();
+    let ocr_cancel = crate::cancellation::CancellationFlag::new(false);
     let (blocks, model_init_ms, ocr_ms) = if !effective_ocr.is_empty()
-        && let Ok(Some(spec)) = eff_prefs.selected_plugin_ocr(cred_dir.as_deref())
+        && let Ok(Some(spec)) =
+            eff_prefs.selected_plugin_ocr_cancellable(cred_dir.as_deref(), &ocr_cancel)
     {
-        let cancel = crate::cancellation::CancellationFlag::new(false);
-        match crate::engine::cloud::recognize_plugin_ocr(&spec, &image, &cancel) {
+        match crate::engine::cloud::recognize_plugin_ocr(&spec, &image, &ocr_cancel) {
             Ok(b) => {
                 source_label.push_str(&plugin_label);
                 (b, 0, ocr_start.elapsed().as_millis())
@@ -2427,5 +3022,53 @@ mod tests {
         let long = "a".repeat(blocked::DEFAULT_MAX_CHARS + 50);
         let out = window_text_any(&p, &["Code.exe"], |_| Some(long));
         assert_eq!(out.chars().count(), blocked::DEFAULT_MAX_CHARS);
+    }
+
+    #[test]
+    fn capture_ime_context_honors_cancel_and_ignores_invalid_or_self_windows() {
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let target = sayit_sdk_host::ActivationTarget {
+            window_handle: 100,
+            process_id: 200,
+            cursor_position: None,
+        };
+        let cancelled = capture_ime_context(target, &[], false, &cancel);
+        assert_eq!(cancelled.status, sayit_sdk_host::CaptureStatus::TimedOut);
+
+        cancel.store(false, std::sync::atomic::Ordering::Release);
+        let zero = capture_ime_context(
+            sayit_sdk_host::ActivationTarget {
+                window_handle: 0,
+                process_id: 200,
+                cursor_position: None,
+            },
+            &[],
+            false,
+            &cancel,
+        );
+        assert_eq!(zero.status, sayit_sdk_host::CaptureStatus::Empty);
+
+        let own = capture_ime_context(
+            sayit_sdk_host::ActivationTarget {
+                window_handle: 100,
+                process_id: std::process::id(),
+                cursor_position: None,
+            },
+            &[],
+            true,
+            &cancel,
+        );
+        assert_eq!(own.status, sayit_sdk_host::CaptureStatus::Empty);
+
+        let cancelled_flag = crate::cancellation::CancellationFlag::new(true);
+        let stage = capture_or_recognize_window_cancellable(
+            100,
+            "Code.exe",
+            false,
+            &cancelled_flag,
+            || panic!("取消标记生效后不得继续调用 valid 或探针"),
+        )
+        .unwrap();
+        assert!(matches!(stage, WindowOcrStage::Ready(None)));
     }
 }

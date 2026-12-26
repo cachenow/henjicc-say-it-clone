@@ -622,7 +622,7 @@ impl WindowRead {
         let session = std::sync::Arc::downgrade(&active);
         let plugin_ocr = job
             .settings
-            .selected_plugin_ocr(job.credentials.as_deref())?;
+            .selected_plugin_ocr_cancellable(job.credentials.as_deref(), &job.cancel)?;
         let defer_plugin = plugin_ocr.is_some();
         let cancel = job.cancel.clone();
         std::thread::Builder::new()
@@ -639,10 +639,11 @@ impl WindowRead {
                         && !macos_native::focused_input_is_secure(target.process).unwrap_or(true)
                 };
                 let read = match BUSY.try_lock() {
-                    Ok(_guard) => crate::context::capture_or_recognize_window(
+                    Ok(_guard) => crate::context::capture_or_recognize_window_cancellable(
                         target.window as isize,
                         &app_name,
                         defer_plugin,
+                        &cancel,
                         valid,
                     ),
                     Err(_) => Err("文字识别仍忙，已跳过本次看屏识词"),

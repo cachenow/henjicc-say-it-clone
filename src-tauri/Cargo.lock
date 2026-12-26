@@ -5482,6 +5482,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
+ "cc",
  "cpal",
  "ed25519-dalek",
  "fs2",

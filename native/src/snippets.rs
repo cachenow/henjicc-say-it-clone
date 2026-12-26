@@ -43,16 +43,58 @@ pub struct MatchHit<'a> {
     pub kind: MatchKind,
 }
 
-static PINYIN: OnceLock<RwLock<PinyinTable>> = OnceLock::new();
+enum SharedPinyinTable {
+    Builtin(PinyinTable),
+    #[cfg(windows)]
+    Loaded(sayit_sdk_host::ime_host::LoadedPinyinTable),
+}
 
-fn pinyin_lock() -> &'static RwLock<PinyinTable> {
-    PINYIN.get_or_init(|| RwLock::new(PinyinTable::default()))
+impl SharedPinyinTable {
+    fn encode_syllables(&self, term: &str) -> Option<Vec<String>> {
+        match self {
+            Self::Builtin(table) => table.encode_syllables(term),
+            #[cfg(windows)]
+            Self::Loaded(table) => table.encode_syllables(term),
+        }
+    }
+}
+
+static PINYIN: OnceLock<RwLock<SharedPinyinTable>> = OnceLock::new();
+
+fn pinyin_lock() -> &'static RwLock<SharedPinyinTable> {
+    PINYIN.get_or_init(|| RwLock::new(SharedPinyinTable::Builtin(PinyinTable::default())))
 }
 
 #[allow(dead_code)]
 pub fn refresh_pinyin_table() {
     if let Ok(mut guard) = pinyin_lock().write() {
-        *guard = PinyinTable::default();
+        *guard = SharedPinyinTable::Builtin(PinyinTable::default());
+    }
+}
+
+/// 用外部单字拼音读音增量扩展内置常用字表（可用于补全生僻字同音匹配）。
+#[allow(dead_code)]
+pub fn refresh_pinyin_table_from_readings<I>(readings: I)
+where
+    I: IntoIterator<Item = (char, String)>,
+{
+    let mut table = PinyinTable::default();
+    for (ch, code) in readings {
+        let trimmed = code.trim();
+        if is_cjk(ch) && !trimmed.is_empty() {
+            table.insert(ch, trimmed.to_ascii_lowercase());
+        }
+    }
+    if let Ok(mut guard) = pinyin_lock().write() {
+        *guard = SharedPinyinTable::Builtin(table);
+    }
+}
+
+/// Windows 进程内输入法加载水杉拼音词库后，直接切换快捷短语同音匹配使用的完整单字读音表。
+#[cfg(windows)]
+pub fn refresh_pinyin_table_from_ime(table: sayit_sdk_host::ime_host::LoadedPinyinTable) {
+    if let Ok(mut guard) = pinyin_lock().write() {
+        *guard = SharedPinyinTable::Loaded(table);
     }
 }
 
@@ -248,7 +290,7 @@ fn match_voice_with_table<'a>(
     raw_text: &str,
     snippets: &'a [Snippet],
     homophone_enabled: bool,
-    pinyin: &PinyinTable,
+    pinyin: &SharedPinyinTable,
 ) -> Option<MatchHit<'a>> {
     let input_core = normalize_voice_core(raw_text);
     if input_core.is_empty() {
@@ -883,5 +925,22 @@ mod tests {
 
         assert_eq!(collect_hotwords(&list, true), vec!["开票信息", "开发票"]);
         assert!(collect_hotwords(&list, false).is_empty());
+    }
+
+    #[test]
+    fn refresh_pinyin_table_enables_rare_cjk_homophone_matching() {
+        let list = vec![sample("rare", "哲昆", &[], "", "展开正文")];
+        assert!(match_voice("喆堃", &list, true).is_none());
+
+        refresh_pinyin_table_from_readings([
+            ('喆', "zhe".to_string()),
+            ('堃', "KUN".to_string()),
+        ]);
+        let hit = match_voice("喆堃", &list, true).expect("刷新单字读音后应命中生僻字同音短语");
+        assert_eq!(hit.snippet.id, "rare");
+        assert_eq!(hit.kind, MatchKind::Homophone);
+
+        refresh_pinyin_table();
+        assert!(match_voice("喆堃", &list, true).is_none());
     }
 }

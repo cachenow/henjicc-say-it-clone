@@ -112,6 +112,47 @@ fn is_link_or_junction(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
+#[cfg(target_os = "macos")]
+fn is_macos_system_root_symlink(path: &Path) -> bool {
+    let expected = if path == Path::new("/var") {
+        "private/var"
+    } else if path == Path::new("/tmp") {
+        "private/tmp"
+    } else {
+        return false;
+    };
+    fs::read_link(path)
+        .ok()
+        .is_some_and(|target| target == Path::new(expected) || target == Path::new(&format!("/{expected}")))
+}
+
+fn reject_symlink_in_path(path: &Path) -> Result<(), String> {
+    let mut probe = PathBuf::new();
+    for comp in path.components() {
+        probe.push(comp);
+        if matches!(
+            comp,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        ) {
+            continue;
+        }
+        match fs::symlink_metadata(&probe) {
+            Ok(meta) => {
+                if is_link_or_junction(&meta) {
+                    #[cfg(target_os = "macos")]
+                    if is_macos_system_root_symlink(&probe) {
+                        continue;
+                    }
+                    return Err(format!("拒绝访问符号链接或重解析点目录：{}", probe.display()));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(format!("读取目录信息失败（{}）：{err}", probe.display())),
+        }
+    }
+    Ok(())
+}
+
 fn validate_custom_beta_root(candidate: &Path) -> Option<PathBuf> {
     if !candidate.is_absolute() {
         return None;
@@ -207,12 +248,18 @@ use crate::providers::credential_store::{CredentialKey, CredentialStore, Credent
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
-struct PluginScopedCredentials(Vec<(CredentialKey, Zeroizing<String>)>);
+struct PluginScopedCredentials {
+    values: Vec<(CredentialKey, Zeroizing<String>)>,
+    allowed_empty: Vec<CredentialKey>,
+}
 
 impl CredentialStore for PluginScopedCredentials {
     fn get(&self, key: &CredentialKey) -> Result<Option<String>, String> {
-        if let Some((_, secret)) = self.0.iter().find(|(k, _)| k == key) {
+        if let Some((_, secret)) = self.values.iter().find(|(k, _)| k == key) {
             return Ok(Some(secret.to_string()));
+        }
+        if self.allowed_empty.iter().any(|k| k == key) {
+            return Ok(None);
         }
         Err("凭据范围不匹配".into())
     }
@@ -697,6 +744,7 @@ pub fn open_browser_login(
     provider: &str,
 ) -> Result<(plugin::PluginRuntimeSpec, plugin::PluginBrowserSessionManifest, PathBuf), String> {
     let root = home()?;
+    reject_symlink_in_path(&root)?;
     fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     let lock = lock_file(&root)?;
     fs2::FileExt::try_lock_shared(&lock).map_err(|_| "插件正在使用或更新，请稍后重试")?;
@@ -724,6 +772,7 @@ pub fn open_browser_login(
         .ok_or("该插件没有声明 browserSession")?;
     spec.data_dir = root.join("plugin-data").join(id);
     let webview_dir = root.join("plugin-webviews").join(id);
+    reject_symlink_in_path(&webview_dir)?;
     fs::create_dir_all(&webview_dir).map_err(|e| format!("创建插件登录目录失败：{e}"))?;
     Ok((spec, browser, webview_dir))
 }
@@ -791,11 +840,19 @@ fn run_action(
         };
         scoped.push((key, raw));
     }
-    if let Some(session_json) = browser_session.filter(|s| !s.trim().is_empty()) {
+    let mut allowed_empty = Vec::new();
+    if spec.browser_session.is_some() {
         let session_key = CredentialKey::plugin_session(&spec.plugin_id)?;
-        scoped.push((session_key, session_json));
+        if let Some(session_json) = browser_session.filter(|s| !s.trim().is_empty()) {
+            scoped.push((session_key, session_json));
+        } else {
+            allowed_empty.push(session_key);
+        }
     }
-    let creds = CredentialStoreHandle::from_store(Arc::new(PluginScopedCredentials(scoped)));
+    let creds = CredentialStoreHandle::from_store(Arc::new(PluginScopedCredentials {
+        values: scoped,
+        allowed_empty,
+    }));
     spec = spec.bind_credentials(creds);
     spec.data_dir = root.join("plugin-data").join(id);
 
@@ -1562,5 +1619,26 @@ mod tests {
         assert!(plugin::validate_version("1.0.0/evil").is_err());
         assert!(plugin::validate_version("2.2.12-beta.1+build").is_ok());
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn scoped_credentials_allow_missing_own_browser_session_but_reject_foreign_keys() {
+        let own_session = CredentialKey::plugin_session("com.example.own").unwrap();
+        let foreign_session = CredentialKey::plugin_session("com.example.other").unwrap();
+        let foreign_secret = CredentialKey::provider("openai", "apiKey").unwrap();
+
+        let creds = PluginScopedCredentials {
+            values: Vec::new(),
+            allowed_empty: vec![own_session.clone()],
+        };
+        assert_eq!(creds.get(&own_session).unwrap(), None);
+        assert_eq!(
+            creds.get(&foreign_session).unwrap_err(),
+            "凭据范围不匹配"
+        );
+        assert_eq!(
+            creds.get(&foreign_secret).unwrap_err(),
+            "凭据范围不匹配"
+        );
     }
 }

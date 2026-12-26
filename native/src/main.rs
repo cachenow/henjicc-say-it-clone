@@ -64,6 +64,10 @@ fn sayit_file_types() -> Vec<nsh_core::file_type::FileType> {
 #[cfg(any(windows, target_os = "macos"))]
 fn main() -> std::process::ExitCode {
     #[cfg(windows)]
+    if let Some(code) = sayit_sdk_host::ime_host::handle_cli_subcommand_if_present_for(sayit_nsh::ID) {
+        return std::process::ExitCode::from(code as u8);
+    }
+    #[cfg(windows)]
     let entry = std::time::Instant::now();
     #[cfg(windows)]
     if std::env::args_os()

@@ -35,6 +35,9 @@ zip = { version = "2.4.2", default-features = false, features = ["deflate"] }
 [features]
 performance-acceptance = []
 
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
+
 [target.'cfg(windows)'.dependencies]
 msime-onnx-rerank = { git = "https://github.com/metasequoiaime/msime.git", rev = "50c81f42c339d28bc2f47d1926c8e85ee04f6f06", features = ["runtime"] }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-24"] }

@@ -1,13 +1,11 @@
 use super::*;
 use crate::application::ExecutionMode;
 use recognition::Output;
-use std::{
-    io::{BufRead, BufReader, BufWriter, Write},
-    process::{Child, Command, Stdio},
-    time::Instant,
-};
+use sayit_sdk_host::host;
+use std::{io::BufWriter, time::Instant};
 use zeroize::Zeroizing;
 
+#[allow(dead_code)]
 #[path = "../../../src-tauri/src/nsh_wire.rs"]
 pub(crate) mod wire;
 pub use wire::Bailian;
@@ -617,195 +615,356 @@ pub(crate) fn builtin_asr_provider_for_adapter(adapter: &str) -> Option<&'static
         _ => None,
     }
 }
-fn executable() -> Result<PathBuf, String> {
-    let path = std::env::current_exe()
-        .map_err(|e| e.to_string())?
-        .with_file_name(format!("sayit-sdk{}", std::env::consts::EXE_SUFFIX));
-    path.is_file()
-        .then_some(path)
-        .ok_or("缺少云端服务组件，请重新构建原生版".into())
+fn ensure_host_ready() {
+    crate::init_sdk_host();
+    host::set_ui_locale(crate::i18n::active_tag());
 }
 
-pub(crate) fn command() -> Result<Command, String> {
-    let mut cmd = Command::new(executable()?);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    cmd.arg(wire::ARG)
-        .env("SAYIT_UI_LOCALE", crate::i18n::active_tag())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    Ok(cmd)
+struct ScopeDoneGuard<'a> {
+    flag: &'a AtomicBool,
+    tx: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
-pub(super) struct Process {
-    task: &'static str,
-    child: Option<Child>,
-    pub(super) input: Option<mpsc::SyncSender<Vec<u8>>>,
-    pub(super) replies: mpsc::Receiver<Reply>,
-    graceful_shutdown: bool,
-}
-impl Drop for Process {
+impl Drop for ScopeDoneGuard<'_> {
     fn drop(&mut self) {
-        // 先关闭 stdin 写端触发子进程 EOF 取消与整棵孙进程树同步回收（尤其是 ACP npx/Agent），
-        // 超出宽限后再强杀，避免直接 TerminateProcess 泄漏孤儿孙进程。
-        self.input.take();
-        let Some(mut child) = self.child.take() else {
-            return;
-        };
-        if self.graceful_shutdown {
-            let deadline = Instant::now() + Duration::from_secs(4);
-            while Instant::now() < deadline {
-                match child.try_wait() {
-                    Ok(Some(_)) => return,
-                    Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-                    Err(_) => break,
-                }
-            }
-        }
-        if let Err(e) = child.kill() {
-            eprintln!("停止服务进程失败：{e}")
-        }
-        if let Err(e) = child.wait() {
-            eprintln!("等待服务进程退出失败：{e}")
+        self.flag.store(true, Ordering::Release);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(());
         }
     }
 }
-impl Process {
-    fn encode(request: &impl serde::Serialize) -> Result<Zeroizing<Vec<u8>>, String> {
-        serde_json::to_vec(request)
-            .map(Zeroizing::new)
-            .map_err(|_| "无法编码服务参数".into())
-    }
-    fn start(request: Request) -> Result<Self, String> {
-        let task = if request.interpret.is_some() {
-            "同传"
-        } else if request.translation.is_some() {
-            "翻译"
-        } else {
-            "识别"
-        };
-        // Request::drop 会在作用域结束时清零 key、extra_secrets 与 browser_session。
-        let header = Self::encode(&request);
-        drop(request);
-        Self::launch(task, header?)
-    }
 
-    fn launch(task: &'static str, header: Zeroizing<Vec<u8>>) -> Result<Self, String> {
-        Self::launch_with_grace(task, header, false)
-    }
-
-    fn launch_with_grace(
-        task: &'static str,
-        header: Zeroizing<Vec<u8>>,
-        graceful_shutdown: bool,
-    ) -> Result<Self, String> {
-        if header.len() as u64 + 1 >= wire::MAX_HEADER {
-            return Err(format!("{task}内容过长"));
-        }
-        let child = command()?
-            .spawn()
-            .map_err(|e| format!("启动服务进程失败：{e}"))?;
-        let (input, rx) = mpsc::sync_channel::<Vec<u8>>(64);
-        let (tx, replies) = mpsc::sync_channel(128);
-        let mut process = Self {
-            task,
-            child: Some(child),
-            input: Some(input),
-            replies,
-            graceful_shutdown,
-        };
-        let child_ref = process.child.as_mut().ok_or("无法打开服务进程")?;
-        let mut writer = child_ref.stdin.take().ok_or("无法打开服务输入")?;
-        let reader = child_ref.stdout.take().ok_or("无法打开服务输出")?;
-        std::thread::Builder::new()
-            .name("sdk-write".into())
-            .spawn(move || {
-                // 不对含明文的 Zeroizing<Vec<u8>> 做 push 扩容，分两次写出避免旧堆块残留明文。
-                if writer.write_all(&header).is_err() || writer.write_all(b"\n").is_err() {
-                    return;
+fn watch_cancel_or_timeout(
+    cancel: &crate::cancellation::CancellationFlag,
+    done_flag: &AtomicBool,
+    done_rx: tokio::sync::oneshot::Receiver<()>,
+    timeout: Option<Duration>,
+    on_cancel: impl FnOnce(),
+    on_timeout: impl FnOnce(),
+) {
+    let mt_handle = crate::engine::local_runtime_handle()
+        .filter(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    if let Some(handle) = mt_handle {
+        handle.block_on(async {
+            if let Some(limit) = timeout {
+                tokio::select! {
+                    biased;
+                    _ = done_rx => {}
+                    _ = cancel.cancelled() => on_cancel(),
+                    _ = tokio::time::sleep(limit) => on_timeout(),
                 }
-                drop(header);
-                for bytes in rx {
-                    if writer
-                        .write_all(&(bytes.len() as u32).to_le_bytes())
-                        .and_then(|_| writer.write_all(&bytes))
-                        .is_err()
-                        || bytes.is_empty()
-                    {
-                        break;
-                    }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = done_rx => {}
+                    _ = cancel.cancelled() => on_cancel(),
                 }
-            })
-            .map_err(|e| e.to_string())?;
-        std::thread::Builder::new()
-            .name("sdk-read".into())
-            .spawn(move || {
-                let mut buf_reader = BufReader::new(reader);
-                let mut line = Zeroizing::new(String::new());
-                loop {
-                    zeroize::Zeroize::zeroize(&mut *line);
-                    match buf_reader.read_line(&mut line) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {}
-                    }
-                    let Ok(reply) = serde_json::from_str::<Reply>(line.trim_end()) else {
-                        break;
-                    };
-                    if tx.send(reply).is_err() {
-                        break;
-                    }
-                }
-            })
-            .map_err(|e| e.to_string())?;
-        Ok(process)
-    }
-    pub(super) fn next(
-        &self,
-        cancel: &crate::cancellation::CancellationFlag,
-        until: Instant,
-    ) -> Result<Reply, String> {
-        self.next_with_stop(cancel, None, until)
-    }
-
-    pub(super) fn next_with_stop(
-        &self,
-        cancel: &crate::cancellation::CancellationFlag,
-        stop: Option<&AtomicBool>,
-        until: Instant,
-    ) -> Result<Reply, String> {
-        loop {
-            if cancel.load(Ordering::Acquire)
-                || stop.is_some_and(|s| s.load(Ordering::Acquire))
-            {
-                return Err(format!("已取消{}", self.task));
             }
-            if Instant::now() >= until {
-                return Err(format!("云端{}超时", self.task));
+        });
+    } else {
+        let deadline = timeout.map(|d| Instant::now() + d);
+        while !done_flag.load(Ordering::Acquire) {
+            if cancel.load(Ordering::Acquire) {
+                on_cancel();
+                return;
             }
-            match self.replies.recv_timeout(Duration::from_millis(50)) {
-                Ok(Reply::Error(msg)) => return Err(msg),
-                Ok(r) => return Ok(r),
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(format!("云端{}进程已退出", self.task));
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                on_timeout();
+                return;
             }
+            std::thread::sleep(Duration::from_millis(15));
         }
     }
-    fn into_parts(
-        mut self,
-    ) -> Result<(Child, Option<mpsc::SyncSender<Vec<u8>>>, mpsc::Receiver<Reply>, bool), String> {
-        let child = self.child.take().ok_or("ACP 常驻通道初始化失败")?;
-        let input = self.input.take();
-        let (_, dummy_rx) = mpsc::sync_channel(1);
-        let replies = std::mem::replace(&mut self.replies, dummy_rx);
-        let graceful = self.graceful_shutdown;
-        Ok((child, input, replies, graceful))
+}
+
+fn with_host_cancel_flag<R>(
+    cancel: &crate::cancellation::CancellationFlag,
+    f: impl FnOnce(host::CancelFlag) -> R,
+) -> R {
+    let bridged = host::CancelFlag::new(cancel.load(Ordering::Acquire));
+    if bridged.is_cancelled() {
+        return f(bridged);
     }
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let done_flag = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let done_ref = &done_flag;
+        let cancel_watch = bridged.clone();
+        scope.spawn(move || {
+            watch_cancel_or_timeout(
+                cancel,
+                done_ref,
+                done_rx,
+                None,
+                move || cancel_watch.cancel(),
+                || {},
+            );
+        });
+        let _done = ScopeDoneGuard {
+            flag: &done_flag,
+            tx: Some(done_tx),
+        };
+        f(bridged)
+    })
+}
+
+fn with_host_cancel_timeout<R>(
+    cancel: &crate::cancellation::CancellationFlag,
+    timeout: Duration,
+    task_label: &str,
+    f: impl FnOnce(host::CancelFlag) -> Result<R, String>,
+) -> Result<R, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(format!("已取消{task_label}"));
+    }
+    let bridged = host::CancelFlag::new(false);
+    let timed_out = AtomicBool::new(false);
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let done_flag = AtomicBool::new(false);
+    let result = std::thread::scope(|scope| {
+        let done_ref = &done_flag;
+        let cancel_watch = bridged.clone();
+        let timeout_cancel = bridged.clone();
+        let timed_out_ref = &timed_out;
+        scope.spawn(move || {
+            watch_cancel_or_timeout(
+                cancel,
+                done_ref,
+                done_rx,
+                Some(timeout),
+                move || cancel_watch.cancel(),
+                move || {
+                    timed_out_ref.store(true, Ordering::Release);
+                    timeout_cancel.cancel();
+                },
+            );
+        });
+        let _done = ScopeDoneGuard {
+            flag: &done_flag,
+            tx: Some(done_tx),
+        };
+        f(bridged)
+    });
+    if cancel.load(Ordering::Acquire) {
+        return Err(format!("已取消{task_label}"));
+    }
+    if timed_out.load(Ordering::Acquire) && result.is_err() {
+        return Err(format!("云端{task_label}超时"));
+    }
+    result
+}
+
+fn with_cancel_token<R>(
+    cancel: &crate::cancellation::CancellationFlag,
+    f: impl FnOnce(tokio_util::sync::CancellationToken) -> R,
+) -> R {
+    let token = tokio_util::sync::CancellationToken::new();
+    if cancel.load(Ordering::Acquire) {
+        token.cancel();
+        return f(token);
+    }
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let done_flag = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let done_ref = &done_flag;
+        let token_watch = token.clone();
+        scope.spawn(move || {
+            watch_cancel_or_timeout(
+                cancel,
+                done_ref,
+                done_rx,
+                None,
+                move || token_watch.cancel(),
+                || {},
+            );
+        });
+        let _done = ScopeDoneGuard {
+            flag: &done_flag,
+            tx: Some(done_tx),
+        };
+        f(token)
+    })
+}
+
+fn run_cancellable_blocking<T: Send + 'static>(
+    thread_name: &str,
+    task_label: &str,
+    cancel: &crate::cancellation::CancellationFlag,
+    timeout: Duration,
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(format!("已取消{task_label}"));
+    }
+    let (tx, rx) = mpsc::sync_channel::<Result<T, String>>(1);
+    std::thread::Builder::new()
+        .name(thread_name.into())
+        .spawn(move || {
+            let _ = tx.send(work());
+        })
+        .map_err(|e| format!("启动{task_label}线程失败：{e}"))?;
+    let until = Instant::now() + timeout;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(format!("已取消{task_label}"));
+        }
+        if Instant::now() >= until {
+            return Err(format!("云端{task_label}超时"));
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(res) => return res,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(format!("{task_label}线程异常退出"));
+            }
+        }
+    }
+}
+
+fn zeroize_json_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) => zeroize::Zeroize::zeroize(s),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                zeroize_json_value(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values_mut() {
+                zeroize_json_value(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn acp_profile_to_host(wire: wire::AcpWireProfile) -> host::AcpProfile {
+    host::AcpProfile {
+        id: wire.id,
+        kind: wire.kind,
+        display_name: wire.display_name,
+        keep_loaded: wire.keep_loaded,
+        command: wire.command,
+        args: wire.args,
+    }
+}
+
+fn acp_preset_from_host(p: host::AcpPresetInfo) -> wire::AcpPresetInfo {
+    wire::AcpPresetInfo {
+        id: p.id,
+        name: p.name,
+        detected: p.detected,
+        runtime_label: p.runtime_label,
+        missing_hint: p.missing_hint,
+        needs_node: p.needs_node,
+        compliance_warning: p.compliance_warning,
+        compliance_note: p.compliance_note,
+    }
+}
+
+fn acp_probe_from_host(p: host::AcpProbeInfo) -> wire::AcpProbeInfo {
+    wire::AcpProbeInfo {
+        ready: p.ready,
+        auth_required: p.auth_required,
+        agent_name: p.agent_name,
+        agent_title: p.agent_title,
+        agent_version: p.agent_version,
+        detected_runtime: p.detected_runtime,
+        supports_image: p.supports_image,
+        auth_hint: p.auth_hint,
+        last_error: p.last_error,
+        models: p
+            .models
+            .into_iter()
+            .map(|m| wire::AcpModelInfo {
+                id: m.id,
+                label: m.label,
+                default_reasoning: m.default_reasoning,
+                reasoning_options: m
+                    .reasoning_options
+                    .into_iter()
+                    .map(|o| wire::AcpModelOption {
+                        value: o.value,
+                        label: o.label,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+fn llm_done_to_stream_result(done: host::LlmDoneInfo) -> AskStreamResult {
+    AskStreamResult {
+        output: done.output,
+        reasoning: done.reasoning,
+        acp_session_id: done.session_id,
+        acp_cwd: done.cwd,
+        prompt_tokens: done.prompt_tokens,
+        output_tokens: done.output_tokens,
+        reasoning_tokens: done.reasoning_tokens,
+        runtime_start_ms: done.runtime_start_ms,
+        http_ms: done.http_ms,
+    }
+}
+
+fn customization_op_to_host(op: wire::CustomizationOp) -> host::CustomizationOp {
+    match op {
+        wire::CustomizationOp::Push {
+            hotwords,
+            existing_ids,
+        } => host::CustomizationOp::Push {
+            hotwords,
+            existing_ids,
+        },
+        wire::CustomizationOp::Pull => host::CustomizationOp::Pull,
+        wire::CustomizationOp::Clear { existing_ids } => {
+            host::CustomizationOp::Clear { existing_ids }
+        }
+    }
+}
+
+fn customization_result_from_host(res: host::CustomizationResult) -> wire::CustomizationResult {
+    wire::CustomizationResult {
+        ok: res.ok,
+        vocabulary_ids: res.vocabulary_ids,
+        hotwords: res.hotwords,
+        message: res.message,
+    }
+}
+
+fn load_customization_provider_config(
+    provider: &str,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut cfg = serde_json::Map::new();
+    let prefs = nsh_core::element::data_dir()
+        .map(|d| d.join("storage.json"))
+        .and_then(|p| crate::settings::inspect_storage_preferences(&p).ok().flatten())
+        .or_else(crate::settings::persisted_for_preview);
+    let Some(prefs) = prefs else {
+        return cfg;
+    };
+    if let Some(map) = prefs.provider_config.get(provider) {
+        for (k, v) in map {
+            cfg.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(cp) = prefs.custom_providers.iter().find(|c| c.id == provider) {
+        if !cp.kind.trim().is_empty() && !cfg.contains_key("kind") {
+            cfg.insert("kind".into(), serde_json::Value::String(cp.kind.clone()));
+        }
+        let adapter = cp.adapter();
+        if !adapter.is_empty() && !cfg.contains_key("adapter") {
+            cfg.insert(
+                "adapter".into(),
+                serde_json::Value::String(adapter.to_owned()),
+            );
+        }
+        let ep = cp.endpoint.trim();
+        if !ep.is_empty() && !cfg.contains_key("endpoint") {
+            cfg.insert("endpoint".into(), serde_json::Value::String(ep.to_owned()));
+        }
+    }
+    cfg
 }
 
 pub(crate) fn read_aloud(
@@ -817,27 +976,27 @@ pub(crate) fn read_aloud(
     endpoint: Option<String>,
     cancel: &crate::cancellation::CancellationFlag,
 ) -> Result<(), String> {
+    ensure_host_ready();
     if cancel.load(Ordering::Acquire) {
         return Ok(());
     }
     let key = crate::services::credential(dir, &account)?.ok_or("请重新配置语音播报密钥")?;
-    let mut request = wire::ReadAloud {
-        voice_provider: provider,
-        key,
+    let voice_provider = match provider {
+        wire::VoiceProvider::DeepSeek => host::VoiceProvider::DeepSeek,
+        wire::VoiceProvider::Bailian => host::VoiceProvider::Bailian,
+        wire::VoiceProvider::Volcengine => host::VoiceProvider::Volcengine,
+    };
+    let req = host::ReadAloudRequest {
+        voice_provider,
+        key: host::SecretString::new(key),
         answer,
         workspace_id,
         endpoint,
     };
-    let header = Process::encode(&request);
-    zeroize::Zeroize::zeroize(&mut request.key);
     if cancel.load(Ordering::Acquire) {
         return Ok(());
     }
-    let process = Process::launch("播报", header?)?;
-    match process.next(cancel, Instant::now() + Duration::from_secs(1800))? {
-        Reply::Done => Ok(()),
-        _ => Err("无效的播报响应".into()),
-    }
+    with_cancel_token(cancel, |token| host::read_aloud(req, token))
 }
 
 pub(crate) fn customization_sync(
@@ -846,39 +1005,48 @@ pub(crate) fn customization_sync(
     op: wire::CustomizationOp,
     cancel: &crate::cancellation::CancellationFlag,
 ) -> Result<wire::CustomizationResult, String> {
+    let provider_config = load_customization_provider_config(provider);
+    customization_sync_with_config(dir, provider, provider_config, op, cancel)
+}
+
+pub(crate) fn customization_sync_with_config(
+    dir: Option<PathBuf>,
+    provider: &str,
+    provider_config: serde_json::Map<String, serde_json::Value>,
+    op: wire::CustomizationOp,
+    cancel: &crate::cancellation::CancellationFlag,
+) -> Result<wire::CustomizationResult, String> {
+    ensure_host_ready();
     let key = {
         let _guard = crate::services::BAILIAN_CRED_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        if cancel.load(Ordering::Acquire) {
             return Err("已取消热词同步".into());
         }
         crate::services::credential(dir, &account(provider))?
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| "请先在模型设置中配置该供应商的 API Key".to_owned())?
     };
-    let mut request = wire::CustomizationRequest {
+    let req = host::CustomizationRequest {
         product_id: NSH_PRODUCT_ID.into(),
         provider: provider.to_owned(),
-        key,
+        key: host::SecretString::new(key),
         extension: None,
         extra_secrets: Default::default(),
         browser_session: None,
-        provider_config: Default::default(),
-        op,
+        provider_config,
+        op: customization_op_to_host(op),
     };
-    let header = Process::encode(&request);
-    zeroize::Zeroize::zeroize(&mut request.key);
-    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+    if cancel.load(Ordering::Acquire) {
         return Err("已取消热词同步".into());
     }
-    let process = Process::launch("热词同步", header?)?;
     // 串行同步两个目标模型，最坏路径（list→update/create ×2）可达 180s；
-    // 绑定可取消标记，在换 Key/切纯本地/重置时立即终止子进程。
-    match process.next(cancel, Instant::now() + Duration::from_secs(200))? {
-        Reply::Customization(res) => Ok(res),
-        _ => Err("无效的云端词表同步响应".into()),
-    }
+    // 将真实取消标记桥接进宿主，确保换 Key/切纯本地/重置时立即中止未完成的 HTTP 与远端写操作。
+    with_host_cancel_timeout(cancel, Duration::from_secs(200), "热词同步", |host_cancel| {
+        host::sync_customization(req, host_cancel)
+    })
+    .map(customization_result_from_host)
 }
 
 pub(crate) fn customization_sync_plugin(
@@ -888,6 +1056,7 @@ pub(crate) fn customization_sync_plugin(
     op: wire::CustomizationOp,
     cancel: &crate::cancellation::CancellationFlag,
 ) -> Result<wire::CustomizationResult, String> {
+    ensure_host_ready();
     if cancel.load(Ordering::Acquire) {
         return Err("已取消热词同步".into());
     }
@@ -904,7 +1073,7 @@ pub(crate) fn customization_sync_plugin(
         if let Some(val) = crate::services::credential(dir.clone(), &ext.account_for(field))?
             && !val.trim().is_empty()
         {
-            extra_secrets.insert(field.clone(), wire::SecretString::new(val));
+            extra_secrets.insert(field.clone(), host::SecretString::new(val));
         }
     }
     let browser_session = if ext.browser_session {
@@ -917,11 +1086,11 @@ pub(crate) fn customization_sync_plugin(
                 &ext.session_account(),
                 cancel,
             )?;
-            Some(wire::SecretString(fresh))
+            Some(host::SecretString(fresh))
         } else {
             crate::services::credential(dir, &ext.session_account())?
                 .filter(|v| !v.trim().is_empty())
-                .map(wire::SecretString::new)
+                .map(host::SecretString::new)
         }
     } else {
         None
@@ -940,43 +1109,41 @@ pub(crate) fn customization_sync_plugin(
             provider_config.insert(k.clone(), v.clone());
         }
     }
-    let mut request = wire::CustomizationRequest {
+    let req = host::CustomizationRequest {
         product_id: NSH_PRODUCT_ID.into(),
         provider: ext.provider.clone(),
-        key,
+        key: host::SecretString::new(key),
         extension: Some((ext.id.clone(), ext.digest.clone())),
         extra_secrets,
         browser_session,
         provider_config,
-        op,
+        op: customization_op_to_host(op),
     };
-    let header = Process::encode(&request);
-    zeroize::Zeroize::zeroize(&mut request.key);
     if cancel.load(Ordering::Acquire) {
         return Err("已取消热词同步".into());
     }
-    let process = Process::launch("热词同步", header?)?;
-    match process.next(cancel, Instant::now() + Duration::from_secs(120))? {
-        Reply::Customization(res) => Ok(res),
-        _ => Err("无效的插件热词同步响应".into()),
-    }
+    with_host_cancel_timeout(cancel, Duration::from_secs(120), "热词同步", |host_cancel| {
+        host::sync_customization(req, host_cancel)
+    })
+    .map(customization_result_from_host)
 }
 
 pub(crate) fn acp_request(op: wire::AcpRequest) -> Result<wire::AcpReply, String> {
-    let timeout = match &op {
-        wire::AcpRequest::DetectPresets => Duration::from_secs(15),
-        wire::AcpRequest::Probe(_) => Duration::from_secs(60),
-        wire::AcpRequest::LaunchLogin(_) => Duration::from_secs(15),
-        wire::AcpRequest::Daemon => {
-            return Err("ACP 对话需通过流式会话执行".into())
+    ensure_host_ready();
+    match op {
+        wire::AcpRequest::DetectPresets => Ok(wire::AcpReply::Presets(
+            host::acp_detect_presets()
+                .into_iter()
+                .map(acp_preset_from_host)
+                .collect(),
+        )),
+        wire::AcpRequest::Probe(profile) => host::acp_probe(acp_profile_to_host(profile))
+            .map(acp_probe_from_host)
+            .map(wire::AcpReply::Probe),
+        wire::AcpRequest::LaunchLogin(profile) => {
+            host::acp_launch_login(acp_profile_to_host(profile)).map(wire::AcpReply::Login)
         }
-    };
-    let header = Process::encode(&op)?;
-    let process = Process::launch_with_grace("ACP Agent", header, true)?;
-    let never = crate::cancellation::CancellationFlag::new(false);
-    match process.next(&never, Instant::now() + timeout)? {
-        Reply::Acp(reply) => Ok(reply),
-        _ => Err("无效的 ACP 响应".into()),
+        wire::AcpRequest::Daemon => Err("ACP 对话需通过流式会话执行".into()),
     }
 }
 
@@ -1013,51 +1180,78 @@ pub(crate) enum AskEvent {
 }
 
 pub(crate) fn sdk_llm_stream(
-    mut request: wire::SdkLlmRequest,
+    request: wire::SdkLlmRequest,
     cancel: &crate::cancellation::CancellationFlag,
     mut on_event: impl FnMut(AskEvent),
 ) -> Result<AskStreamResult, String> {
+    ensure_host_ready();
+    let key = host::SecretString::new(request.key);
     if cancel.load(Ordering::Acquire) {
-        zeroize::Zeroize::zeroize(&mut request.key);
+        drop(key);
         return Err("已取消处理".into());
     }
-    let header = Process::encode(&request);
-    zeroize::Zeroize::zeroize(&mut request.key);
-    let process = Process::launch_with_grace("大模型", header?, true)?;
-    let until = Instant::now() + Duration::from_secs(195);
-    loop {
-        match process.next(cancel, until)? {
-            Reply::LlmDelta { text, reasoning } => {
+    let host_req = host::SdkLlmRequest {
+        adapter: request.adapter,
+        model: request.model,
+        key,
+        endpoint: request.endpoint,
+        workspace_id: request.workspace_id,
+        system: request.system,
+        user: request.user,
+        images: request.images,
+        reasoning: request.reasoning,
+        web_search: request.web_search,
+        non_stream: request.non_stream,
+    };
+    let host_cancel = host::CancelFlag::new(false);
+    let timed_out = AtomicBool::new(false);
+    let (ev_tx, ev_rx) = mpsc::channel::<(String, String)>();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let done_flag = AtomicBool::new(false);
+    let result = std::thread::scope(|scope| {
+        let done_ref = &done_flag;
+        let run_cancel = host_cancel.clone();
+        let worker = scope.spawn(move || {
+            let _done = ScopeDoneGuard {
+                flag: done_ref,
+                tx: Some(done_tx),
+            };
+            host::run_sdk_llm(host_req, run_cancel, move |text, reasoning| {
                 if !text.is_empty() || !reasoning.is_empty() {
-                    on_event(AskEvent::Delta { text, reasoning });
+                    let _ = ev_tx.send((text, reasoning));
                 }
-            }
-            Reply::LlmDone {
-                output,
-                reasoning,
-                session_id,
-                cwd,
-                prompt_tokens,
-                output_tokens,
-                reasoning_tokens,
-                runtime_start_ms,
-                http_ms,
-            } => {
-                return Ok(AskStreamResult {
-                    output,
-                    reasoning,
-                    acp_session_id: session_id,
-                    acp_cwd: cwd,
-                    prompt_tokens,
-                    output_tokens,
-                    reasoning_tokens,
-                    runtime_start_ms,
-                    http_ms,
-                });
-            }
-            _ => return Err("无效的大模型流式响应".into()),
+            })
+        });
+        let cancel_watch = host_cancel.clone();
+        let timeout_cancel = host_cancel.clone();
+        let timed_out_ref = &timed_out;
+        scope.spawn(move || {
+            watch_cancel_or_timeout(
+                cancel,
+                done_ref,
+                done_rx,
+                Some(Duration::from_secs(195)),
+                move || cancel_watch.cancel(),
+                move || {
+                    timed_out_ref.store(true, Ordering::Release);
+                    timeout_cancel.cancel();
+                },
+            );
+        });
+        for (text, reasoning) in ev_rx {
+            on_event(AskEvent::Delta { text, reasoning });
         }
+        worker
+            .join()
+            .map_err(|_| "大语言模型工作线程异常退出".to_owned())?
+    });
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消处理".into());
     }
+    if timed_out.load(Ordering::Acquire) && result.is_err() {
+        return Err("云端大模型超时".into());
+    }
+    result.map(llm_done_to_stream_result)
 }
 
 pub(crate) fn plugin_llm_stream(
@@ -1065,57 +1259,92 @@ pub(crate) fn plugin_llm_stream(
     cancel: &crate::cancellation::CancellationFlag,
     mut on_event: impl FnMut(AskEvent),
 ) -> Result<AskStreamResult, String> {
+    ensure_host_ready();
     if cancel.load(Ordering::Acquire) {
         return Err("已取消处理".into());
     }
-    let wrapped = wire::PluginLlmWire::PluginLlm(request);
-    let header = Process::encode(&wrapped);
-    drop(wrapped);
-    let process = Process::launch_with_grace("插件大模型", header?, true)?;
-    let until = Instant::now() + Duration::from_secs(195);
+    let host_req = host::PluginLlmRequest {
+        plugin_id: request.plugin_id,
+        digest: request.digest,
+        provider: request.provider,
+        model: request.model,
+        key: host::SecretString(request.key.into_zeroizing()),
+        extra_secrets: request
+            .extra_secrets
+            .into_iter()
+            .map(|(k, v)| (k, host::SecretString(v.into_zeroizing())))
+            .collect(),
+        browser_session: request
+            .browser_session
+            .map(|s| host::SecretString(s.into_zeroizing())),
+        provider_config: request.provider_config,
+        system_prompt: request.system_prompt,
+        user_prompt: request.user_prompt,
+        images: request.images,
+        reasoning: request.reasoning,
+        web_search: request.web_search,
+        non_stream: request.non_stream,
+    };
+    let host_cancel = host::CancelFlag::new(false);
+    let timed_out = AtomicBool::new(false);
+    let (ev_tx, ev_rx) = mpsc::channel::<(String, String)>();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let done_flag = AtomicBool::new(false);
     let mut saw_reasoning_delta = false;
-    loop {
-        match process.next(cancel, until)? {
-            Reply::LlmDelta { text, reasoning } => {
-                if !reasoning.is_empty() {
-                    saw_reasoning_delta = true;
-                }
+    let result = std::thread::scope(|scope| {
+        let done_ref = &done_flag;
+        let run_cancel = host_cancel.clone();
+        let worker = scope.spawn(move || {
+            let _done = ScopeDoneGuard {
+                flag: done_ref,
+                tx: Some(done_tx),
+            };
+            host::run_plugin_llm(host_req, run_cancel, move |text, reasoning| {
                 if !text.is_empty() || !reasoning.is_empty() {
-                    on_event(AskEvent::Delta { text, reasoning });
+                    let _ = ev_tx.send((text, reasoning));
                 }
+            })
+        });
+        let cancel_watch = host_cancel.clone();
+        let timeout_cancel = host_cancel.clone();
+        let timed_out_ref = &timed_out;
+        scope.spawn(move || {
+            watch_cancel_or_timeout(
+                cancel,
+                done_ref,
+                done_rx,
+                Some(Duration::from_secs(195)),
+                move || cancel_watch.cancel(),
+                move || {
+                    timed_out_ref.store(true, Ordering::Release);
+                    timeout_cancel.cancel();
+                },
+            );
+        });
+        for (text, reasoning) in ev_rx {
+            if !reasoning.is_empty() {
+                saw_reasoning_delta = true;
             }
-            Reply::LlmDone {
-                output,
-                reasoning,
-                session_id,
-                cwd,
-                prompt_tokens,
-                output_tokens,
-                reasoning_tokens,
-                runtime_start_ms,
-                http_ms,
-            } => {
-                if !saw_reasoning_delta && !reasoning.is_empty() {
-                    on_event(AskEvent::Delta {
-                        text: String::new(),
-                        reasoning: reasoning.clone(),
-                    });
-                }
-                return Ok(AskStreamResult {
-                    output,
-                    reasoning,
-                    acp_session_id: session_id,
-                    acp_cwd: cwd,
-                    prompt_tokens,
-                    output_tokens,
-                    reasoning_tokens,
-                    runtime_start_ms,
-                    http_ms,
-                });
-            }
-            _ => return Err("无效的插件大模型响应".into()),
+            on_event(AskEvent::Delta { text, reasoning });
         }
+        worker
+            .join()
+            .map_err(|_| "插件大语言模型工作线程异常退出".to_owned())?
+    });
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消处理".into());
     }
+    if timed_out.load(Ordering::Acquire) && result.is_err() {
+        return Err("云端插件大模型超时".into());
+    }
+    let done = result?;
+    if !saw_reasoning_delta && !done.reasoning.is_empty() {
+        on_event(AskEvent::Delta {
+            text: String::new(),
+            reasoning: done.reasoning.clone(),
+        });
+    }
+    Ok(llm_done_to_stream_result(done))
 }
 
 pub(crate) fn sdk_discover_builtin_llm(
@@ -1124,20 +1353,14 @@ pub(crate) fn sdk_discover_builtin_llm(
     endpoint: Option<String>,
     workspace_id: Option<String>,
 ) -> Result<Vec<String>, String> {
-    let req = wire::DiscoverLlmRequest::DiscoverBuiltinLlm {
+    ensure_host_ready();
+    let req = host::DiscoverLlmRequest::Builtin {
         adapter: adapter.to_owned(),
-        key: wire::SecretString::new(key),
+        key: host::SecretString::new(key),
         endpoint,
         workspace_id,
     };
-    let header = Process::encode(&req);
-    drop(req);
-    let process = Process::launch_with_grace("模型列表", header?, true)?;
-    let never = crate::cancellation::CancellationFlag::new(false);
-    match process.next(&never, Instant::now() + Duration::from_secs(30))? {
-        Reply::DiscoveredModels(models) => Ok(models),
-        _ => Err("无效的模型发现响应".into()),
-    }
+    host::discover_llm_models(req, host::CancelFlag::new(false))
 }
 
 pub(crate) fn sdk_discover_plugin_llm(
@@ -1146,12 +1369,13 @@ pub(crate) fn sdk_discover_plugin_llm(
     model_id: &str,
     dir: Option<PathBuf>,
 ) -> Result<Vec<String>, String> {
+    ensure_host_ready();
     let key = match ext.account() {
         Some(acc) => crate::services::credential(dir.clone(), &acc)?
             .filter(|s| !s.trim().is_empty())
-            .map(wire::SecretString::new)
+            .map(host::SecretString::new)
             .ok_or("请先配置插件密钥")?,
-        None => wire::SecretString::default(),
+        None => host::SecretString::default(),
     };
     let mut extra_secrets = std::collections::BTreeMap::new();
     for field in ext.secret_field_keys().into_iter().skip(1) {
@@ -1159,7 +1383,7 @@ pub(crate) fn sdk_discover_plugin_llm(
         let value = crate::services::credential(dir.clone(), &acc)?
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| format!("请先配置插件密钥字段：{field}"))?;
-        extra_secrets.insert(field, wire::SecretString::new(value));
+        extra_secrets.insert(field, host::SecretString::new(value));
     }
     let browser_session = if ext.browser_session {
         if ext.browser_auto_sync {
@@ -1172,12 +1396,12 @@ pub(crate) fn sdk_discover_plugin_llm(
                 &ext.session_account(),
                 &never,
             )?;
-            Some(wire::SecretString(fresh))
+            Some(host::SecretString(fresh))
         } else {
             let value = crate::services::credential(dir, &ext.session_account())?
                 .filter(|s| !s.trim().is_empty())
                 .ok_or("插件登录会话未配置或已清除，请在插件页重新获取登录会话")?;
-            Some(wire::SecretString::new(value))
+            Some(host::SecretString::new(value))
         }
     } else {
         None
@@ -1191,7 +1415,7 @@ pub(crate) fn sdk_discover_plugin_llm(
     if let Some(map) = p.provider_config.get(&format!("plugin:{}", ext.id)) {
         provider_config.extend(map.clone());
     }
-    let req = wire::DiscoverLlmRequest::DiscoverPluginLlm {
+    let req = host::DiscoverLlmRequest::Plugin {
         plugin_id: ext.id.clone(),
         digest: ext.digest.clone(),
         provider: ext.provider.clone(),
@@ -1201,225 +1425,66 @@ pub(crate) fn sdk_discover_plugin_llm(
         browser_session,
         provider_config,
     };
-    let header = Process::encode(&req);
-    drop(req);
-    let process = Process::launch_with_grace("插件模型列表", header?, true)?;
-    let never = crate::cancellation::CancellationFlag::new(false);
-    match process.next(&never, Instant::now() + Duration::from_secs(30))? {
-        Reply::DiscoveredModels(models) => Ok(models),
-        _ => Err("无效的插件模型发现响应".into()),
-    }
+    host::discover_llm_models(req, host::CancelFlag::new(false))
 }
 
-struct AcpDaemonChild {
-    child: Child,
-    graceful_shutdown: bool,
-}
-impl Drop for AcpDaemonChild {
-    fn drop(&mut self) {
-        if self.graceful_shutdown {
-            let deadline = Instant::now() + Duration::from_secs(4);
-            while Instant::now() < deadline {
-                match self.child.try_wait() {
-                    Ok(Some(_)) => return,
-                    Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-                    Err(_) => break,
-                }
-            }
-        }
-        if let Err(e) = self.child.kill() {
-            eprintln!("停止服务进程失败：{e}")
-        }
-        if let Err(e) = self.child.wait() {
-            eprintln!("等待服务进程退出失败：{e}")
-        }
-    }
+static ACP_HOST: std::sync::OnceLock<Mutex<Option<Arc<host::AcpHost>>>> =
+    std::sync::OnceLock::new();
+
+fn acp_host_slot() -> &'static Mutex<Option<Arc<host::AcpHost>>> {
+    ACP_HOST.get_or_init(|| Mutex::new(None))
 }
 
-struct AcpMultiplexer {
-    input: Mutex<Option<mpsc::SyncSender<Vec<u8>>>>,
-    waiters: Arc<Mutex<std::collections::HashMap<String, mpsc::Sender<Reply>>>>,
-    child: Mutex<Option<AcpDaemonChild>>,
+fn acp_host_if_running() -> Option<Arc<host::AcpHost>> {
+    acp_host_slot().lock().ok().and_then(|g| g.clone())
 }
 
-impl AcpMultiplexer {
-    fn spawn() -> Result<Arc<Self>, String> {
-        let header = Process::encode(&wire::AcpRequest::Daemon)?;
-        let process = Process::launch_with_grace("ACP Agent", header, true)?;
-        let never = crate::cancellation::CancellationFlag::new(false);
-        match process.next(&never, Instant::now() + Duration::from_secs(20))? {
-            Reply::Ready => {}
-            _ => return Err("ACP 常驻通道初始化失败".into()),
-        }
-        let (child, input, replies, graceful_shutdown) = process.into_parts()?;
-        let waiters: Arc<Mutex<std::collections::HashMap<String, mpsc::Sender<Reply>>>> =
-            Arc::new(Mutex::new(std::collections::HashMap::new()));
-        let mux = Arc::new(Self {
-            input: Mutex::new(input),
-            waiters: waiters.clone(),
-            child: Mutex::new(Some(AcpDaemonChild {
-                child,
-                graceful_shutdown,
-            })),
-        });
-        let mux_weak = Arc::downgrade(&mux);
-        std::thread::Builder::new()
-            .name("acp-mux-read".into())
-            .spawn(move || {
-                for reply in replies {
-                    match reply {
-                        Reply::AcpEvent { request_id, inner } => {
-                            let target = waiters
-                                .lock()
-                                .ok()
-                                .and_then(|map| map.get(&request_id).cloned());
-                            if let Some(tx) = target {
-                                let _ = tx.send(*inner);
-                            }
-                        }
-                        Reply::Error(msg) => {
-                            let all: Vec<_> = waiters
-                                .lock()
-                                .map(|mut map| map.drain().map(|(_, tx)| tx).collect())
-                                .unwrap_or_default();
-                            for tx in all {
-                                let _ = tx.send(Reply::Error(msg.clone()));
-                            }
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                if let Ok(mut map) = waiters.lock() {
-                    map.clear();
-                }
-                if let Some(live) = mux_weak.upgrade()
-                    && let Ok(mut slot) = ACP_DAEMON.lock()
-                    && slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &live))
-                {
-                    slot.take();
-                }
-            })
-            .map_err(|e| e.to_string())?;
-        Ok(mux)
+fn ensure_acp_host() -> Result<Arc<host::AcpHost>, String> {
+    ensure_host_ready();
+    let mut guard = acp_host_slot().lock().map_err(|_| "ACP 常驻通道锁失败")?;
+    if let Some(existing) = guard.as_ref() {
+        return Ok(Arc::clone(existing));
     }
-
-    fn clone_input(&self) -> Option<mpsc::SyncSender<Vec<u8>>> {
-        self.input.lock().ok().and_then(|g| g.clone())
-    }
-
-    fn send_control(&self, msg: &wire::AcpDaemonInput) {
-        if let Some(tx) = self.clone_input()
-            && let Ok(bytes) = serde_json::to_vec(msg)
-        {
-            let _ = tx.try_send(bytes);
-        }
-    }
-
-    fn shutdown(&self) {
-        self.send_control(&wire::AcpDaemonInput::Cancel {
-            request_id: String::new(),
-        });
-        if let Ok(mut map) = self.waiters.lock() {
-            map.clear();
-        }
-        if let Ok(mut guard) = self.input.lock() {
-            guard.take();
-        }
-        if let Ok(mut guard) = self.child.lock() {
-            guard.take();
-        }
-    }
-}
-
-static ACP_DAEMON: std::sync::LazyLock<Mutex<Option<Arc<AcpMultiplexer>>>> =
-    std::sync::LazyLock::new(|| Mutex::new(None));
-static ACP_DAEMON_SPAWN: std::sync::LazyLock<Mutex<()>> =
-    std::sync::LazyLock::new(|| Mutex::new(()));
-
-fn ensure_acp_daemon() -> Result<Arc<AcpMultiplexer>, String> {
-    if let Some(mux) = ACP_DAEMON
-        .lock()
-        .map_err(|_| "ACP 常驻通道锁失败")?
-        .as_ref()
-        .filter(|m| m.clone_input().is_some())
-        .cloned()
-    {
-        return Ok(mux);
-    }
-    let _spawn_guard = ACP_DAEMON_SPAWN.lock().map_err(|_| "ACP 常驻通道锁失败")?;
-    if let Some(mux) = ACP_DAEMON
-        .lock()
-        .map_err(|_| "ACP 常驻通道锁失败")?
-        .as_ref()
-        .filter(|m| m.clone_input().is_some())
-        .cloned()
-    {
-        return Ok(mux);
-    }
-    // 启动与握手期间不持有 ACP_DAEMON 锁，防止 UI 线程控制调用（关闭会话/清理/退出）被阻塞。
-    let mux = AcpMultiplexer::spawn()?;
-    let mut guard = ACP_DAEMON.lock().map_err(|_| "ACP 常驻通道锁失败")?;
-    *guard = Some(mux.clone());
-    Ok(mux)
-}
-
-fn evict_acp_daemon(mux: &Arc<AcpMultiplexer>) {
-    let removed = ACP_DAEMON
-        .lock()
-        .ok()
-        .and_then(|mut guard| {
-            guard
-                .as_ref()
-                .is_some_and(|cur| Arc::ptr_eq(cur, mux))
-                .then(|| guard.take())
-                .flatten()
-        });
-    if let Some(dead) = removed {
-        let _ = std::thread::Builder::new()
-            .name("acp-evict".into())
-            .spawn(move || dead.shutdown());
-    }
-}
-
-fn send_acp_control(msg: &wire::AcpDaemonInput) {
-    let mux = ACP_DAEMON.lock().ok().and_then(|g| g.clone());
-    if let Some(mux) = mux {
-        mux.send_control(msg);
-    }
+    let created = Arc::new(host::AcpHost::new());
+    *guard = Some(Arc::clone(&created));
+    Ok(created)
 }
 
 pub(crate) fn acp_set_keep_loaded(id: &str, keep_loaded: bool) {
-    send_acp_control(&wire::AcpDaemonInput::SetKeepLoaded {
-        id: id.to_owned(),
-        keep_loaded,
-    });
+    if let Some(host) = acp_host_if_running() {
+        host.set_keep_loaded(id, keep_loaded);
+    }
 }
 
 pub(crate) fn acp_invalidate_provider(id: &str) {
-    send_acp_control(&wire::AcpDaemonInput::Invalidate(id.to_owned()));
+    if let Some(host) = acp_host_if_running() {
+        host.invalidate(id);
+    }
 }
 
 pub(crate) fn acp_close_session(key: &str) {
-    if !key.trim().is_empty() {
-        send_acp_control(&wire::AcpDaemonInput::CloseSession(key.to_owned()));
+    if !key.trim().is_empty()
+        && let Some(host) = acp_host_if_running()
+    {
+        host.close_session(key);
     }
 }
 
 pub(crate) fn acp_shutdown_daemon() {
-    let removed = ACP_DAEMON.lock().ok().and_then(|mut g| g.take());
-    if let Some(mux) = removed {
+    let removed = acp_host_slot().lock().ok().and_then(|mut g| g.take());
+    if let Some(host) = removed {
+        host.shutdown();
         let _ = std::thread::Builder::new()
             .name("acp-shutdown".into())
-            .spawn(move || mux.shutdown());
+            .spawn(move || drop(host));
     }
 }
 
-/// 同步等待 ACP 常驻守护进程优雅退出或强杀回收，供重置数据与迁移数据目录前解除 `acp-sandbox` 句柄占用。
+/// 同步回收进程内常驻 ACP 代理及其子进程，供重置数据与迁移数据目录前解除 `acp-sandbox` 句柄占用。
 pub(crate) fn acp_shutdown_daemon_blocking() {
-    let removed = ACP_DAEMON.lock().ok().and_then(|mut g| g.take());
-    if let Some(mux) = removed {
-        mux.shutdown();
+    let removed = acp_host_slot().lock().ok().and_then(|mut g| g.take());
+    if let Some(host) = removed {
+        host.shutdown_blocking();
     }
 }
 
@@ -1429,6 +1494,7 @@ pub(crate) fn acp_prompt_stream(
     permission_slot: Option<&Arc<Mutex<Option<mpsc::SyncSender<Vec<u8>>>>>>,
     mut on_event: impl FnMut(AskEvent),
 ) -> Result<AskStreamResult, String> {
+    ensure_host_ready();
     if cancel.load(Ordering::Acquire) {
         return Err("已取消处理".into());
     }
@@ -1436,20 +1502,8 @@ pub(crate) fn acp_prompt_stream(
         request.request_id = uuid::Uuid::new_v4().to_string();
     }
     let req_id = request.request_id.clone();
-    let payload = serde_json::to_vec(&wire::AcpDaemonInput::Prompt(request))
-        .map_err(|_| "无法编码 ACP 对话请求")?;
+    let host = ensure_acp_host()?;
 
-    struct RemoveWaiter {
-        waiters: Arc<Mutex<std::collections::HashMap<String, mpsc::Sender<Reply>>>>,
-        req_id: String,
-    }
-    impl Drop for RemoveWaiter {
-        fn drop(&mut self) {
-            if let Ok(mut map) = self.waiters.lock() {
-                map.remove(&self.req_id);
-            }
-        }
-    }
     struct ClearSlot<'a>(Option<&'a Arc<Mutex<Option<mpsc::SyncSender<Vec<u8>>>>>>);
     impl Drop for ClearSlot<'_> {
         fn drop(&mut self) {
@@ -1460,110 +1514,108 @@ pub(crate) fn acp_prompt_stream(
             }
         }
     }
-
-    let mut active_mux = None;
-    let mut active_rx = None;
-    let mut active_guard = None;
-    for _ in 0..2 {
-        if cancel.load(Ordering::Acquire) {
-            return Err("已取消处理".into());
-        }
-        let mux = ensure_acp_daemon()?;
-        let (tx, rx) = mpsc::channel::<Reply>();
-        if let Ok(mut map) = mux.waiters.lock() {
-            map.insert(req_id.clone(), tx);
-        }
-        let guard = RemoveWaiter {
-            waiters: mux.waiters.clone(),
-            req_id: req_id.clone(),
-        };
-        on_event(AskEvent::Started);
-        if let Some(input) = mux.clone_input()
-            && input.send(payload.clone()).is_ok()
-        {
-            active_mux = Some(mux);
-            active_rx = Some(rx);
-            active_guard = Some(guard);
-            break;
-        }
-        drop(guard);
-        evict_acp_daemon(&mux);
-    }
-    let (Some(mux), Some(rx), Some(_waiter_guard)) = (active_mux, active_rx, active_guard) else {
-        return Err("ACP 常驻通道写入失败".into());
-    };
     if let Some(slot) = permission_slot
         && let Ok(mut guard) = slot.lock()
     {
-        *guard = mux.clone_input();
+        let (marker_tx, _marker_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        *guard = Some(marker_tx);
     }
     let _clear = ClearSlot(permission_slot);
-    let until = Instant::now() + Duration::from_secs(210);
-    loop {
-        if cancel.load(Ordering::Acquire) {
-            mux.send_control(&wire::AcpDaemonInput::Cancel {
-                request_id: req_id.clone(),
-            });
-            return Err("已取消ACP Agent".into());
-        }
-        if Instant::now() >= until {
-            mux.send_control(&wire::AcpDaemonInput::Cancel {
-                request_id: req_id.clone(),
-            });
-            return Err("云端ACP Agent超时".into());
-        }
-        match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(Reply::LlmDelta { text, reasoning }) => {
-                if !text.is_empty() || !reasoning.is_empty() {
-                    on_event(AskEvent::Delta { text, reasoning });
+
+    let host_req = host::AcpPromptRequest {
+        request_id: request.request_id,
+        profile: acp_profile_to_host(request.profile),
+        system_prompt: request.system_prompt,
+        user_prompt: request.user_prompt,
+        images: request.images,
+        history_prefix: request.history_prefix,
+        model: request.model,
+        reasoning_effort: request.reasoning_effort,
+        permission_mode: request.permission_mode,
+        allow_web: request.allow_web,
+        workspace_dir: request.workspace_dir,
+        resume_session_id: request.resume_session_id,
+        resume_cwd: request.resume_cwd,
+        resume_permission_mode: request.resume_permission_mode,
+        resume_allow_web: request.resume_allow_web,
+        reuse_session_key: request.reuse_session_key,
+    };
+
+    on_event(AskEvent::Started);
+
+    let token = tokio_util::sync::CancellationToken::new();
+    let timed_out = AtomicBool::new(false);
+    let (ev_tx, ev_rx) = mpsc::channel::<host::AcpEvent>();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let done_flag = AtomicBool::new(false);
+    let result = std::thread::scope(|scope| {
+        let host_ref = host.as_ref();
+        let done_ref = &done_flag;
+        let token_run = token.clone();
+        let worker = scope.spawn(move || {
+            let _done = ScopeDoneGuard {
+                flag: done_ref,
+                tx: Some(done_tx),
+            };
+            host_ref.prompt(host_req, token_run, move |ev| {
+                let _ = ev_tx.send(ev);
+            })
+        });
+        let token_cancel = token.clone();
+        let token_timeout = token.clone();
+        let timed_out_ref = &timed_out;
+        let req_id_ref = req_id.as_str();
+        scope.spawn(move || {
+            watch_cancel_or_timeout(
+                cancel,
+                done_ref,
+                done_rx,
+                Some(Duration::from_secs(210)),
+                move || {
+                    token_cancel.cancel();
+                    host_ref.cancel(Some(req_id_ref));
+                },
+                move || {
+                    timed_out_ref.store(true, Ordering::Release);
+                    token_timeout.cancel();
+                    host_ref.cancel(Some(req_id_ref));
+                },
+            );
+        });
+        for ev in ev_rx {
+            match ev {
+                host::AcpEvent::Delta { text, reasoning } => {
+                    if !text.is_empty() || !reasoning.is_empty() {
+                        on_event(AskEvent::Delta { text, reasoning });
+                    }
                 }
-            }
-            Ok(Reply::AcpToolStep { id, title, status }) => {
-                on_event(AskEvent::ToolStep { id, title, status });
-            }
-            Ok(Reply::AcpPermissionRequest {
-                request_id,
-                title,
-                detail,
-            }) => {
-                on_event(AskEvent::Permission {
+                host::AcpEvent::ToolStep { id, title, status } => {
+                    on_event(AskEvent::ToolStep { id, title, status });
+                }
+                host::AcpEvent::PermissionRequest {
                     request_id,
                     title,
                     detail,
-                });
+                } => {
+                    on_event(AskEvent::Permission {
+                        request_id,
+                        title,
+                        detail,
+                    });
+                }
             }
-            Ok(Reply::LlmDone {
-                output,
-                reasoning,
-                session_id,
-                cwd,
-                prompt_tokens,
-                output_tokens,
-                reasoning_tokens,
-                runtime_start_ms,
-                http_ms,
-            }) => {
-                return Ok(AskStreamResult {
-                    output,
-                    reasoning,
-                    acp_session_id: session_id,
-                    acp_cwd: cwd,
-                    prompt_tokens,
-                    output_tokens,
-                    reasoning_tokens,
-                    runtime_start_ms,
-                    http_ms,
-                });
-            }
-            Ok(Reply::Error(msg)) => return Err(msg),
-            Ok(_) => return Err("无效的 ACP 对话响应".into()),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                evict_acp_daemon(&mux);
-                return Err("云端ACP Agent进程已退出".into());
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
+        worker
+            .join()
+            .map_err(|_| "ACP Agent 工作线程异常退出".to_owned())?
+    });
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消ACP Agent".into());
     }
+    if timed_out.load(Ordering::Acquire) && result.is_err() {
+        return Err("云端ACP Agent超时".into());
+    }
+    result.map(llm_done_to_stream_result)
 }
 
 pub(crate) fn send_acp_permission(
@@ -1571,16 +1623,16 @@ pub(crate) fn send_acp_permission(
     request_id: String,
     allow: bool,
 ) -> Result<(), String> {
-    let tx = slot
-        .lock()
-        .map_err(|_| "权限通道锁失败")?
-        .clone()
-        .ok_or("当前没有等待审批的 ACP 会话")?;
-    let bytes = serde_json::to_vec(&wire::AcpDaemonInput::Permission(
-        wire::AcpPermissionDecision { request_id, allow },
-    ))
-    .map_err(|_| "无法编码权限回复")?;
-    tx.try_send(bytes).map_err(|_| "ACP 权限通道已关闭".into())
+    let active = slot.lock().map_err(|_| "权限通道锁失败")?.is_some();
+    if !active {
+        return Err("当前没有等待审批的 ACP 会话".into());
+    }
+    let host = acp_host_if_running().ok_or("当前没有等待审批的 ACP 会话")?;
+    if host.respond_permission(&request_id, allow) {
+        Ok(())
+    } else {
+        Err("ACP 权限通道已关闭".into())
+    }
 }
 
 #[derive(Clone)]
@@ -1600,6 +1652,18 @@ impl Preferences {
         &self,
         credentials_dir: Option<&std::path::Path>,
     ) -> Result<Option<PluginOcrSpec>, String> {
+        let never = crate::cancellation::CancellationFlag::new(false);
+        self.selected_plugin_ocr_cancellable(credentials_dir, &never)
+    }
+
+    pub(crate) fn selected_plugin_ocr_cancellable(
+        &self,
+        credentials_dir: Option<&std::path::Path>,
+        cancel: &crate::cancellation::CancellationFlag,
+    ) -> Result<Option<PluginOcrSpec>, String> {
+        if cancel.load(Ordering::Acquire) {
+            return Err("已取消 OCR 识别".into());
+        }
         let trimmed = self.ocr_model.trim();
         if self.execution == ExecutionMode::Local
             || trimmed.is_empty()
@@ -1628,9 +1692,8 @@ impl Preferences {
             .into_iter()
             .map(|(k, v)| (k, v.into_zeroizing()))
             .collect();
-        let never_ocr = crate::cancellation::CancellationFlag::new(false);
         let browser_session = choice
-            .browser_session_in(credentials_dir, &never_ocr)?
+            .browser_session_in(credentials_dir, cancel)?
             .map(wire::SecretString::into_zeroizing);
         let provider_config = choice.provider_config_in(self);
         Ok(Some(PluginOcrSpec {
@@ -1651,6 +1714,10 @@ pub(crate) fn recognize_plugin_ocr(
     image: &image::DynamicImage,
     cancel: &crate::cancellation::CancellationFlag,
 ) -> Result<Vec<crate::ocr::OcrTextBlock>, String> {
+    ensure_host_ready();
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消 OCR 识别".into());
+    }
     let mut png = Vec::new();
     image
         .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
@@ -1658,46 +1725,36 @@ pub(crate) fn recognize_plugin_ocr(
     let extra_secrets = spec
         .extra_secrets
         .iter()
-        .map(|(k, v)| (k.clone(), wire::SecretString::new(v.as_str().to_owned())))
+        .map(|(k, v)| (k.clone(), host::SecretString::new(v.as_str().to_owned())))
         .collect();
-    let header = Process::encode(&wire::OcrRequest::OcrRecognize {
+    let req = host::OcrRequest {
         plugin_id: spec.plugin_id.clone(),
         digest: spec.digest.clone(),
         provider: spec.provider.clone(),
         model: spec.model.clone(),
-        key: wire::SecretString::new(spec.key.as_str().to_owned()),
+        key: host::SecretString::new(spec.key.as_str().to_owned()),
         extra_secrets,
         browser_session: spec
             .browser_session
             .as_ref()
-            .map(|s| wire::SecretString::new(s.as_str().to_owned())),
+            .map(|s| host::SecretString::new(s.as_str().to_owned())),
         provider_config: spec.provider_config.clone(),
-        image_bytes: u32::try_from(png.len()).map_err(|_| "OCR 截图过大")?,
-    })?;
-    let mut process = Process::launch("屏幕文字识别", header)?;
-    process
-        .input
-        .take()
-        .ok_or("OCR 插件输入管道不可用")?
-        .send(png)
-        .map_err(|_| "发送 OCR 截图失败".to_owned())?;
-    match process.next(cancel, Instant::now() + Duration::from_secs(15))? {
-        Reply::OcrBlocks(blocks) => Ok(blocks
-            .into_iter()
-            .map(|b| crate::ocr::OcrTextBlock {
-                text: b.text,
-                confidence: b.confidence,
-                bounds: crate::ocr::NormalizedRegion {
-                    left: b.left,
-                    top: b.top,
-                    right: b.right,
-                    bottom: b.bottom,
-                }
-                .clamped(),
-            })
-            .collect()),
-        _ => Err("无法读取 OCR 插件返回结果".into()),
-    }
+    };
+    let blocks = with_host_cancel_flag(cancel, |flag| host::recognize_plugin_ocr(req, png, flag))?;
+    Ok(blocks
+        .into_iter()
+        .map(|b| crate::ocr::OcrTextBlock {
+            text: b.text,
+            confidence: b.confidence,
+            bounds: crate::ocr::NormalizedRegion {
+                left: b.left,
+                top: b.top,
+                right: b.right,
+                bottom: b.bottom,
+            }
+            .clamped(),
+        })
+        .collect())
 }
 
 pub(crate) const NSH_PRODUCT_ID: &str = wire::NSH_PRODUCT_ID;
@@ -1707,26 +1764,38 @@ pub(crate) fn updater_check(
     channel: Option<String>,
     updates_dir: PathBuf,
 ) -> Result<wire::UpdaterReply, String> {
+    ensure_host_ready();
     if !crate::settings_ext::NSH_UPDATER_INSTALL_SUPPORTED {
         return Ok(wire::UpdaterReply::Disabled {
             reason: crate::settings_ext::NSH_UPDATER_DISABLED_REASON.into(),
         });
     }
-    let header = Process::encode(&wire::UpdaterRequest::Check {
-        product_id: NSH_PRODUCT_ID.into(),
-        current_version,
-        channel,
-        updates_dir,
-    })?;
-    let process = Process::launch_with_grace("更新检查", header, true)?;
-    let never = crate::cancellation::CancellationFlag::new(false);
-    match process.next(&never, Instant::now() + Duration::from_secs(40))? {
-        Reply::Updater(
-            reply @ (wire::UpdaterReply::Disabled { .. }
-            | wire::UpdaterReply::UpToDate { .. }
-            | wire::UpdaterReply::Available { .. }),
-        ) => Ok(reply),
-        _ => Err("无效的更新检查响应".into()),
+    let policy = host::UpdatePolicy::for_nsh_worker(NSH_PRODUCT_ID)?;
+    match host::updater_check(&policy, &current_version, channel.as_deref(), &updates_dir)? {
+        host::UpdateCheckOutcome::Disabled { reason } => Ok(wire::UpdaterReply::Disabled { reason }),
+        host::UpdateCheckOutcome::UpToDate { source } => Ok(wire::UpdaterReply::UpToDate { source }),
+        host::UpdateCheckOutcome::Available {
+            source,
+            available,
+            ready_path,
+        } => Ok(wire::UpdaterReply::Available {
+            source,
+            available: wire::WireAvailableUpdate {
+                product_id: policy.product_id().to_owned(),
+                channel: host::NSH_UPDATER_CHANNEL.to_owned(),
+                version: available.version,
+                tag: available.tag,
+                pub_date: available.pub_date,
+                prerelease: available.prerelease,
+                notes: available.notes,
+                release_url: available.release_url,
+                filename: available.filename,
+                size_bytes: available.size_bytes,
+                sha256: available.sha256,
+                urls: available.urls,
+            },
+            ready_path,
+        }),
     }
 }
 
@@ -1734,25 +1803,26 @@ pub(crate) fn updater_download(
     available: wire::WireAvailableUpdate,
     updates_dir: PathBuf,
     cancel: &crate::cancellation::CancellationFlag,
-    mut on_progress: impl FnMut(u64, u64),
+    on_progress: impl FnMut(u64, u64),
 ) -> Result<PathBuf, String> {
+    ensure_host_ready();
     crate::settings_ext::validate_nsh_update_download(&available)?;
-    let header = Process::encode(&wire::UpdaterRequest::Download {
-        product_id: NSH_PRODUCT_ID.into(),
-        available,
-        updates_dir,
-    })?;
-    let process = Process::launch_with_grace("更新下载", header, true)?;
-    let until = Instant::now() + Duration::from_secs(3600);
-    loop {
-        match process.next(cancel, until)? {
-            Reply::Updater(wire::UpdaterReply::Progress { downloaded, total }) => {
-                on_progress(downloaded, total);
-            }
-            Reply::Updater(wire::UpdaterReply::Ready { path }) => return Ok(path),
-            _ => return Err("无效的更新下载响应".into()),
-        }
-    }
+    let policy = host::UpdatePolicy::for_nsh_worker(NSH_PRODUCT_ID)?;
+    let host_avail = host::AvailableUpdate {
+        version: available.version,
+        tag: available.tag,
+        pub_date: available.pub_date,
+        prerelease: available.prerelease,
+        notes: available.notes,
+        release_url: available.release_url,
+        filename: available.filename,
+        size_bytes: available.size_bytes,
+        sha256: available.sha256,
+        urls: available.urls,
+    };
+    with_host_cancel_flag(cancel, |flag| {
+        host::updater_download(&policy, &host_avail, &updates_dir, &flag, on_progress)
+    })
 }
 
 pub(crate) fn updater_install(
@@ -1761,6 +1831,7 @@ pub(crate) fn updater_install(
     size_bytes: u64,
     sha256: String,
 ) -> Result<(), String> {
+    ensure_host_ready();
     crate::settings_ext::validate_nsh_update_install(
         NSH_PRODUCT_ID,
         &updates_dir,
@@ -1768,191 +1839,16 @@ pub(crate) fn updater_install(
         size_bytes,
         &sha256,
     )?;
-    let header = Process::encode(&wire::UpdaterRequest::Install {
-        product_id: NSH_PRODUCT_ID.into(),
-        updates_dir,
-        filename,
-        size_bytes,
-        sha256,
-    })?;
-    let process = Process::launch_with_grace("更新安装", header, true)?;
-    let never = crate::cancellation::CancellationFlag::new(false);
-    match process.next(&never, Instant::now() + Duration::from_secs(90))? {
-        Reply::Updater(wire::UpdaterReply::Launched) => Ok(()),
-        _ => Err("无效的更新安装响应".into()),
-    }
-}
-
-#[cfg(windows)]
-pub(crate) fn ime_register(
-    data_root: PathBuf,
-    mut on_progress: impl FnMut(String, String, u64, u64),
-) -> Result<bool, String> {
-    if let Some(reason) = crate::ime_panel::ime_isolation_block_reason() {
-        return Err(reason.into());
-    }
-    let header = Process::encode(&wire::ImeRequest::Register {
-        product_id: NSH_PRODUCT_ID.into(),
-        data_root,
-    })?;
-    let process = Process::launch_with_grace("输入法注册", header, true)?;
-    let never = crate::cancellation::CancellationFlag::new(false);
-    let until = Instant::now() + Duration::from_secs(600);
-    loop {
-        match process.next(&never, until)? {
-            Reply::Ime(wire::ImeEvent::Progress {
-                phase,
-                filename,
-                downloaded,
-                total,
-            }) => on_progress(phase, filename, downloaded, total),
-            Reply::Ime(wire::ImeEvent::Done { registered }) => return Ok(registered),
-            _ => return Err("无效的输入法注册响应".into()),
-        }
-    }
-}
-
-#[cfg(windows)]
-pub(crate) fn ime_unregister(
-    mut on_progress: impl FnMut(String, String, u64, u64),
-) -> Result<bool, String> {
-    if let Some(reason) = crate::ime_panel::ime_isolation_block_reason() {
-        return Err(reason.into());
-    }
-    let header = Process::encode(&wire::ImeRequest::Unregister {
-        product_id: NSH_PRODUCT_ID.into(),
-    })?;
-    let process = Process::launch_with_grace("输入法卸载", header, true)?;
-    let never = crate::cancellation::CancellationFlag::new(false);
-    let until = Instant::now() + Duration::from_secs(180);
-    loop {
-        match process.next(&never, until)? {
-            Reply::Ime(wire::ImeEvent::Progress {
-                phase,
-                filename,
-                downloaded,
-                total,
-            }) => on_progress(phase, filename, downloaded, total),
-            Reply::Ime(wire::ImeEvent::Done { registered }) => return Ok(registered),
-            _ => return Err("无效的输入法卸载响应".into()),
-        }
-    }
-}
-
-#[cfg(windows)]
-pub(crate) enum ImeDaemonEvent {
-    NeuralStatus {
-        tier: Option<String>,
-        error: Option<String>,
-    },
-    Exited,
-}
-
-#[cfg(windows)]
-pub(crate) struct ImeDaemon {
-    input: mpsc::SyncSender<Vec<u8>>,
-    alive: Arc<std::sync::atomic::AtomicBool>,
-    process: Process,
-    pub(crate) pipe_name: String,
-}
-
-#[cfg(windows)]
-impl ImeDaemon {
-    pub(crate) fn start(
-        data_root: PathBuf,
-        settings: wire::ImeWireSettings,
-        snippets: Vec<wire::ImeWireSnippet>,
-        dark: bool,
-        accent: u32,
-        bg: u32,
-        mut on_progress: impl FnMut(String, String, u64, u64),
-        on_event: impl Fn(ImeDaemonEvent) + Send + 'static,
-    ) -> Result<Self, String> {
-        if let Some(reason) = crate::ime_panel::ime_isolation_block_reason() {
-            return Err(reason.into());
-        }
-        let header = Process::encode(&wire::ImeRequest::Serve {
-            product_id: NSH_PRODUCT_ID.into(),
-            data_root,
-            settings,
-            snippets,
-            dark,
-            accent,
-            bg,
-        })?;
-        let mut process = Process::launch_with_grace("输入法服务", header, true)?;
-        let never = crate::cancellation::CancellationFlag::new(false);
-        let until = Instant::now() + Duration::from_secs(600);
-        let pipe_name = loop {
-            match process.next(&never, until)? {
-                Reply::Ime(wire::ImeEvent::Progress {
-                    phase,
-                    filename,
-                    downloaded,
-                    total,
-                }) => on_progress(phase, filename, downloaded, total),
-                Reply::Ime(wire::ImeEvent::Ready { pipe_name }) => break pipe_name,
-                _ => return Err("无效的输入法服务响应".into()),
-            }
-        };
-        let input = process
-            .input
-            .clone()
-            .ok_or("输入法控制通道未初始化")?;
-        let (_dead_tx, dummy_rx) = mpsc::sync_channel(1);
-        let replies = std::mem::replace(&mut process.replies, dummy_rx);
-        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let alive_watch = alive.clone();
-        std::thread::Builder::new()
-            .name("ime-watch".into())
-            .spawn(move || {
-                while let Ok(reply) = replies.recv() {
-                    if let Reply::Ime(wire::ImeEvent::NeuralStatus { tier, error }) = reply {
-                        on_event(ImeDaemonEvent::NeuralStatus { tier, error });
-                    }
-                }
-                alive_watch.store(false, Ordering::Release);
-                on_event(ImeDaemonEvent::Exited);
-            })
-            .map_err(|e| e.to_string())?;
-        Ok(Self {
-            input,
-            alive,
-            process,
-            pipe_name,
-        })
-    }
-
-    pub(crate) fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn send_control(&self, ctrl: &wire::ImeControl) -> Result<(), String> {
-        let bytes = serde_json::to_vec(ctrl).map_err(|_| "无法编码输入法配置更新")?;
-        self.input
-            .try_send(bytes)
-            .map_err(|_| "输入法服务控制通道已断开".into())
-    }
-
-    pub(crate) fn request_stop(&self) {
-        let _ = self.input.try_send(Vec::new());
-    }
-
-    pub(crate) fn stop_in_background(self) {
-        self.request_stop();
-        let _ = std::thread::Builder::new()
-            .name("ime-reap".into())
-            .spawn(move || drop(self.process));
-    }
+    let policy = host::UpdatePolicy::for_nsh_worker(NSH_PRODUCT_ID)?;
+    host::updater_install(&policy, &updates_dir, &filename, size_bytes, &sha256)
 }
 
 pub(crate) struct BrowserLoginHandle {
     pub(crate) plugin_id: String,
     pub(crate) digest: String,
-    input: mpsc::SyncSender<Vec<u8>>,
-    sync_rx: Arc<Mutex<mpsc::Receiver<Result<(usize, Zeroizing<String>), String>>>>,
-    alive: Arc<std::sync::atomic::AtomicBool>,
-    process: Arc<Mutex<Option<Process>>>,
+    session: Arc<Mutex<Option<Arc<sayit_sdk_host::browser_login::BrowserLoginSession>>>>,
+    alive: Arc<AtomicBool>,
+    on_closed: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
 }
 
 static OPEN_LOGIN_PLUGINS: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> =
@@ -1960,6 +1856,28 @@ static OPEN_LOGIN_PLUGINS: std::sync::LazyLock<Mutex<std::collections::HashSet<S
 static SILENT_REFRESH_LOCKS: std::sync::LazyLock<
     Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>,
 > = std::sync::LazyLock::new(Default::default);
+
+/// 幂等且无重入地完成登录窗关闭状态收敛：置 `alive = false`、移除全局打开集合并在释放全部锁后触发一次调用方回调。
+fn finalize_browser_login_closed(
+    plugin_id: &str,
+    alive: &AtomicBool,
+    on_closed: &Mutex<Option<Box<dyn FnOnce() + Send>>>,
+) {
+    alive.store(false, Ordering::Release);
+    {
+        let mut set = OPEN_LOGIN_PLUGINS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set.remove(plugin_id);
+    }
+    let cb = on_closed
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(cb) = cb {
+        cb();
+    }
+}
 
 pub(crate) fn refresh_browser_session_silent(
     id: &str,
@@ -1969,6 +1887,7 @@ pub(crate) fn refresh_browser_session_silent(
     account: &str,
     cancel: &crate::cancellation::CancellationFlag,
 ) -> Result<Zeroizing<String>, String> {
+    ensure_host_ready();
     if cancel.load(Ordering::Acquire) {
         return Err("已取消插件会话续期".into());
     }
@@ -1994,21 +1913,20 @@ pub(crate) fn refresh_browser_session_silent(
             .ok_or_else(|| "插件登录窗口已打开，请先点击「同步登录状态」后再试".to_owned())?;
         return Ok(Zeroizing::new(cached));
     }
-    let header = Process::encode(&wire::BrowserLoginRequest {
-        browser_login: true,
-        id: id.to_owned(),
-        digest: digest.to_owned(),
-        provider: provider.to_owned(),
-        silent_refresh: true,
-    })?;
-    let process = Process::launch_with_grace("插件会话续期", header, true)?;
-    let session = match process.next(cancel, Instant::now() + Duration::from_secs(45)) {
-        Ok(Reply::BrowserSession { session_json, .. }) => session_json.into_zeroizing(),
-        Ok(_) => {
-            return Err(
-                "浏览器临时会话自动续期失败：无效响应。请打开登录窗口确认登录状态后重试".into(),
-            );
-        }
+    let id_owned = id.to_owned();
+    let digest_owned = digest.to_owned();
+    let provider_owned = provider.to_owned();
+    let session = match run_cancellable_blocking(
+        "nsh-browser-refresh",
+        "插件会话续期",
+        cancel,
+        Duration::from_secs(45),
+        move || {
+            host::silent_refresh_browser_session(&id_owned, &digest_owned, &provider_owned)
+                .map(|(_, secret)| secret.into_zeroizing())
+        },
+    ) {
+        Ok(session) => session,
         Err(err) => {
             return Err(format!(
                 "浏览器临时会话自动续期失败：{err}。请打开登录窗口确认登录状态后重试"
@@ -2023,9 +1941,11 @@ pub(crate) fn refresh_browser_session_silent(
 
 impl Drop for BrowserLoginHandle {
     fn drop(&mut self) {
-        if let Ok(mut set) = OPEN_LOGIN_PLUGINS.lock() {
-            set.remove(&self.plugin_id);
+        let session = self.session.lock().ok().and_then(|mut g| g.take());
+        if let Some(session) = session {
+            session.close();
         }
+        self.mark_closed();
     }
 }
 
@@ -2036,67 +1956,44 @@ impl BrowserLoginHandle {
         provider: String,
         on_closed: impl FnOnce() + Send + 'static,
     ) -> Result<Self, String> {
-        let header = Process::encode(&wire::BrowserLoginRequest {
-            browser_login: true,
-            id: id.clone(),
-            digest: digest.clone(),
-            provider,
-            silent_refresh: false,
-        })?;
-        let mut process = Process::launch_with_grace("插件登录", header, true)?;
-        let never = crate::cancellation::CancellationFlag::new(false);
-        match process.next(&never, Instant::now() + Duration::from_secs(30))? {
-            Reply::Ready => {}
-            Reply::Done => return Err("插件登录窗口已提前关闭".into()),
-            _ => return Err("插件登录窗口初始化失败".into()),
+        ensure_host_ready();
+        let alive = Arc::new(AtomicBool::new(true));
+        let on_closed_slot: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>> =
+            Arc::new(Mutex::new(Some(Box::new(on_closed))));
+        let plugin_id_cb = id.clone();
+        let alive_cb = Arc::clone(&alive);
+        let on_closed_cb = Arc::clone(&on_closed_slot);
+        let session = host::open_browser_login(
+            &id,
+            &digest,
+            &provider,
+            Some(Box::new(move || {
+                finalize_browser_login_closed(&plugin_id_cb, &alive_cb, &on_closed_cb);
+            })),
+        )?;
+        {
+            let mut set = OPEN_LOGIN_PLUGINS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if alive.load(Ordering::Acquire) {
+                set.insert(id.clone());
+            }
         }
-        if let Ok(mut set) = OPEN_LOGIN_PLUGINS.lock() {
-            set.insert(id.clone());
-        }
-        let input = process
-            .input
-            .clone()
-            .ok_or("插件登录窗口控制通道未初始化")?;
-        let (_dead_tx, dummy_rx) = mpsc::sync_channel(1);
-        let replies = std::mem::replace(&mut process.replies, dummy_rx);
-        let (sync_tx, sync_rx) = mpsc::sync_channel(8);
-        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let alive_watch = alive.clone();
-        let closed_id = id.clone();
-        std::thread::Builder::new()
-            .name("plugin-login-watch".into())
-            .spawn(move || {
-                while let Ok(reply) = replies.recv() {
-                    match reply {
-                        Reply::BrowserSession {
-                            cookie_count,
-                            session_json,
-                        } => {
-                            let _ = sync_tx.send(Ok((cookie_count, session_json.into_zeroizing())));
-                        }
-                        Reply::Error(msg) => {
-                            let _ = sync_tx.send(Err(msg));
-                        }
-                        Reply::Done => break,
-                        _ => {}
-                    }
-                }
-                if let Ok(mut set) = OPEN_LOGIN_PLUGINS.lock() {
-                    set.remove(&closed_id);
-                }
-                alive_watch.store(false, Ordering::Release);
-                drop(sync_tx);
-                on_closed();
-            })
-            .map_err(|e| e.to_string())?;
         Ok(Self {
             plugin_id: id,
             digest,
-            input,
-            sync_rx: Arc::new(Mutex::new(sync_rx)),
+            session: Arc::new(Mutex::new(Some(Arc::new(session)))),
             alive,
-            process: Arc::new(Mutex::new(Some(process))),
+            on_closed: on_closed_slot,
         })
+    }
+
+    fn mark_closed(&self) {
+        finalize_browser_login_closed(&self.plugin_id, &self.alive, &self.on_closed);
+    }
+
+    fn current_session(&self) -> Option<Arc<sayit_sdk_host::browser_login::BrowserLoginSession>> {
+        self.session.lock().ok().and_then(|g| g.clone())
     }
 
     pub(crate) fn is_alive(&self) -> bool {
@@ -2107,63 +2004,326 @@ impl BrowserLoginHandle {
         if !self.is_alive() {
             return Err("插件登录窗口已关闭".into());
         }
-        self.input
-            .try_send(b"focus".to_vec())
-            .map_err(|_| "无法唤起插件登录窗口".into())
+        let Some(session) = self.current_session() else {
+            self.mark_closed();
+            return Err("插件登录窗口已关闭".into());
+        };
+        match session.focus() {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if err.contains("已关闭") {
+                    if let Ok(mut guard) = self.session.lock() {
+                        guard.take();
+                    }
+                    self.mark_closed();
+                }
+                Err(err)
+            }
+        }
     }
 
     pub(crate) fn sync(&self) -> Result<(usize, Zeroizing<String>), String> {
         if !self.is_alive() {
             return Err("登录窗口已关闭，请重新打开登录窗口".into());
         }
-        let rx = self
-            .sync_rx
-            .lock()
-            .map_err(|_| "登录窗口同步锁失败".to_owned())?;
-        while rx.try_recv().is_ok() {}
-        self.input
-            .try_send(b"sync".to_vec())
-            .map_err(|_| "登录窗口连接已断开，请重新打开登录窗口")?;
-        let until = Instant::now() + Duration::from_secs(30);
-        loop {
-            if Instant::now() >= until {
-                return Err("获取登录会话超时，请稍后重试".into());
+        let Some(session) = self.current_session() else {
+            self.mark_closed();
+            return Err("登录窗口已关闭，请重新打开登录窗口".into());
+        };
+        match session.sync_cookies() {
+            Ok((cookie_count, mut session_val)) => {
+                let session_json = Zeroizing::new(session_val.to_string());
+                zeroize_json_value(&mut session_val);
+                Ok((cookie_count, session_json))
             }
-            match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(res) => return res,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err("登录窗口已关闭，请重新打开登录窗口".into());
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if !self.is_alive() {
-                        return Err("登录窗口已关闭，请重新打开登录窗口".into());
+            Err(err) => {
+                if err.contains("已关闭") {
+                    if let Ok(mut guard) = self.session.lock() {
+                        guard.take();
                     }
+                    self.mark_closed();
                 }
+                Err(err)
             }
         }
     }
 
     pub(crate) fn request_close(&self) {
-        let _ = self.input.try_send(Vec::new());
+        self.mark_closed();
     }
 
     pub(crate) fn clear_browsing_data(&self) {
-        if self.is_alive() {
-            let _ = self.input.try_send(b"clear".to_vec());
+        let session = self.session.lock().ok().and_then(|mut g| g.take());
+        if let Some(session) = session {
+            let _ = session.clear_browsing_data();
         }
+        self.mark_closed();
     }
 
     pub(crate) fn close_and_wait(&self) {
-        self.request_close();
-        if let Ok(mut guard) = self.process.lock() {
-            guard.take();
+        let session = self.session.lock().ok().and_then(|mut g| g.take());
+        if let Some(session) = session {
+            session.close();
+        }
+        self.mark_closed();
+    }
+}
+
+fn request_to_speech(req: Request) -> host::SpeechRequest {
+    host::SpeechRequest {
+        product_id: NSH_PRODUCT_ID.into(),
+        interpret: req.interpret.map(|i| host::InterpretOptions {
+            target: i.target,
+            voice: i.voice,
+            preset: i.preset,
+            audio: i.audio,
+        }),
+        extension: req.extension,
+        translation: req.translation.map(|t| host::TranslationPair {
+            source: t.source,
+            target: t.target,
+        }),
+        model: req.model,
+        provider: req.provider,
+        key: host::SecretString(req.key.into_zeroizing()),
+        extra_secrets: req
+            .extra_secrets
+            .into_iter()
+            .map(|(k, v)| (k, host::SecretString(v.into_zeroizing())))
+            .collect(),
+        browser_session: req
+            .browser_session
+            .map(|s| host::SecretString(s.into_zeroizing())),
+        provider_config: req.provider_config,
+        audio: req.audio,
+        weighted_terms: req.weighted_terms,
+        context: req.context,
+        bailian: host::BailianOptions {
+            language_hints: req.bailian.language_hints,
+            semantic_punctuation_enabled: req.bailian.semantic_punctuation_enabled,
+            max_sentence_silence: req.bailian.max_sentence_silence,
+            multi_threshold_mode_enabled: req.bailian.multi_threshold_mode_enabled,
+            heartbeat: req.bailian.heartbeat,
+            speech_noise_threshold: req.bailian.speech_noise_threshold,
+        },
+        bailian_vocab_ids: req.bailian_vocab_ids,
+        language_hints: req.language_hints,
+        diarization_enabled: req.diarization_enabled,
+        speaker_count: req.speaker_count,
+    }
+}
+
+fn realtime_event_to_reply(ev: host::RealtimeEvent) -> Reply {
+    match ev {
+        host::RealtimeEvent::Ready => Reply::Ready,
+        host::RealtimeEvent::Partial(text) => Reply::Partial(text),
+        host::RealtimeEvent::Final(text) => Reply::Final(text),
+        host::RealtimeEvent::Interpreted(part) => Reply::Interpreted(match part {
+            host::InterpretedEvent::Source { text, is_final } => {
+                wire::Interpreted::Source(text, is_final)
+            }
+            host::InterpretedEvent::Translation { text, is_final } => {
+                wire::Interpreted::Translation(text, is_final)
+            }
+            host::InterpretedEvent::Audio {
+                sample_rate,
+                data_base64,
+            } => wire::Interpreted::Audio {
+                rate: sample_rate,
+                data: data_base64,
+            },
+        }),
+        host::RealtimeEvent::Done => Reply::Done,
+        host::RealtimeEvent::Error(msg) => Reply::Error(msg),
+    }
+}
+
+fn send_pcm_frames(
+    session: &host::RealtimeSession,
+    pcm: &[f32],
+    task: &'static str,
+) -> Result<(), String> {
+    for frame in pcm.chunks(32000) {
+        let bytes: Vec<u8> = frame
+            .iter()
+            .flat_map(|&s| sample(s).to_le_bytes())
+            .collect();
+        session
+            .send_audio(bytes)
+            .map_err(|_| format!("云端{task}连接中断或处理过慢"))?;
+    }
+    Ok(())
+}
+
+fn start_realtime_cancellable(
+    req: Request,
+    task: &'static str,
+    cancel: &crate::cancellation::CancellationFlag,
+    stop: Option<&AtomicBool>,
+    until: Instant,
+) -> Result<(host::RealtimeSession, mpsc::Receiver<Reply>), String> {
+    ensure_host_ready();
+    if cancel.load(Ordering::Acquire) || stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+        return Err(format!("已取消{task}"));
+    }
+    let speech = request_to_speech(req);
+    let (ev_tx, ev_rx) = mpsc::channel::<Reply>();
+    let (start_tx, start_rx) = mpsc::sync_channel::<Result<host::RealtimeSession, String>>(1);
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let abandoned_bg = Arc::clone(&abandoned);
+    std::thread::Builder::new()
+        .name("nsh-realtime-open".into())
+        .spawn(move || {
+            let res = host::RealtimeSession::start(speech, move |ev| {
+                let _ = ev_tx.send(realtime_event_to_reply(ev));
+            });
+            if abandoned_bg.load(Ordering::Acquire) {
+                if let Ok(sess) = res {
+                    sess.cancel();
+                }
+                return;
+            }
+            let _ = start_tx.send(res);
+        })
+        .map_err(|e| format!("启动{task}线程失败：{e}"))?;
+    let session = loop {
+        if cancel.load(Ordering::Acquire) || stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+            abandoned.store(true, Ordering::Release);
+            return Err(format!("已取消{task}"));
+        }
+        if Instant::now() >= until {
+            abandoned.store(true, Ordering::Release);
+            return Err(format!("云端{task}超时"));
+        }
+        match start_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Ok(sess)) => break sess,
+            Ok(Err(err)) => return Err(err),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(format!("云端{task}会话启动失败"));
+            }
+        }
+    };
+    Ok((session, ev_rx))
+}
+
+struct LiveStream {
+    task: &'static str,
+    session: host::RealtimeSession,
+    replies: mpsc::Receiver<Reply>,
+}
+
+impl LiveStream {
+    fn start_ready(
+        req: Request,
+        cancel: &crate::cancellation::CancellationFlag,
+        stop: Option<&AtomicBool>,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let task = "识别";
+        let until = Instant::now() + timeout;
+        let (session, replies) = start_realtime_cancellable(req, task, cancel, stop, until)?;
+        let stream = Self {
+            task,
+            session,
+            replies,
+        };
+        if !matches!(stream.next_with_stop(cancel, stop, until)?, Reply::Ready) {
+            return Err("云端连接失败".into());
+        }
+        Ok(stream)
+    }
+
+    fn audio(&self, pcm: &[f32]) -> Result<(), String> {
+        send_pcm_frames(&self.session, pcm, self.task)
+    }
+
+    fn finish(&self) -> Result<(), String> {
+        self.session
+            .finish()
+            .map_err(|_| format!("云端{}连接中断或处理过慢", self.task))
+    }
+
+    fn next(
+        &self,
+        cancel: &crate::cancellation::CancellationFlag,
+        until: Instant,
+    ) -> Result<Reply, String> {
+        self.next_with_stop(cancel, None, until)
+    }
+
+    fn next_with_stop(
+        &self,
+        cancel: &crate::cancellation::CancellationFlag,
+        stop: Option<&AtomicBool>,
+        until: Instant,
+    ) -> Result<Reply, String> {
+        loop {
+            if cancel.load(Ordering::Acquire) || stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                self.session.cancel();
+                return Err(format!("已取消{}", self.task));
+            }
+            if Instant::now() >= until {
+                self.session.cancel();
+                return Err(format!("云端{}超时", self.task));
+            }
+            match self.replies.recv_timeout(Duration::from_millis(50)) {
+                Ok(Reply::Error(msg)) => return Err(msg),
+                Ok(r) => return Ok(r),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(format!("云端{}会话已结束", self.task));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+}
+
+fn transcribe_file_in_process(
+    req: Request,
+    cancel: &crate::cancellation::CancellationFlag,
+) -> Result<Vec<wire::Segment>, String> {
+    ensure_host_ready();
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消识别".into());
+    }
+    let speech = request_to_speech(req);
+    let segments = with_host_cancel_flag(cancel, |flag| host::transcribe_file(speech, flag))?;
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消识别".into());
+    }
+    Ok(segments
+        .into_iter()
+        .map(|s| wire::Segment {
+            start: s.start,
+            end: s.end,
+            text: s.text,
+            words: s.words,
+            speaker_id: s.speaker_id,
+        })
+        .collect())
+}
+
+/// 进程内实时同声传译会话包装（保持 `interpreting.rs` 的通道与控制契约，零子进程）。
+pub(super) struct Process {
+    session: Arc<host::RealtimeSession>,
+    finished: Arc<AtomicBool>,
+    pub(super) input: Option<mpsc::SyncSender<Vec<u8>>>,
+    pub(super) replies: mpsc::Receiver<Reply>,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.input.take();
+        if !self.finished.load(Ordering::Acquire) {
+            self.session.cancel();
         }
     }
 }
 
 enum Input {
     Live {
-        proc: Option<Process>,
+        live: Option<LiveStream>,
         req: Request,
         preroll: std::collections::VecDeque<Vec<f32>>,
         reconnect_attempts: u32,
@@ -2265,7 +2425,7 @@ impl Process {
         m: Choice,
         options: wire::Interpret,
     ) -> Result<Self, String> {
-        let worker = Self::start(Request {
+        let req = Request {
             key: m.key(job)?,
             extra_secrets: m.extra_secrets(job)?,
             browser_session: m.browser_session(job)?,
@@ -2283,34 +2443,68 @@ impl Process {
             language_hints: None,
             diarization_enabled: false,
             speaker_count: None,
-        })?;
-        if !matches!(
-            worker.next(
-                &job.stop.translation,
-                Instant::now() + Duration::from_secs(25)
-            )?,
-            Reply::Ready
-        ) {
+        };
+        let until = Instant::now() + Duration::from_secs(25);
+        let (session, replies) =
+            start_realtime_cancellable(req, "同传", &job.stop.translation, None, until)?;
+        let session = Arc::new(session);
+        let finished = Arc::new(AtomicBool::new(false));
+        let (input_tx, input_rx) = mpsc::sync_channel::<Vec<u8>>(4);
+        let sess_ctrl = Arc::clone(&session);
+        let finished_ctrl = Arc::clone(&finished);
+        std::thread::Builder::new()
+            .name("nsh-interpret-ctrl".into())
+            .spawn(move || {
+                for frame in input_rx {
+                    if frame.is_empty() {
+                        finished_ctrl.store(true, Ordering::Release);
+                        let _ = sess_ctrl.finish();
+                        break;
+                    } else if sess_ctrl.send_audio(frame).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("启动同传控制线程失败：{e}"))?;
+        let worker = Self {
+            session,
+            finished,
+            input: Some(input_tx),
+            replies,
+        };
+        if !matches!(worker.next(&job.stop.translation, until)?, Reply::Ready) {
             return Err("同传服务尚未就绪".into());
         }
         Ok(worker)
     }
 
     pub(super) fn audio(&self, pcm: &[f32]) -> Result<(), String> {
-        let tx = self
-            .input
-            .as_ref()
-            .ok_or_else(|| format!("云端{}连接已关闭", self.task))?;
-        for frame in pcm.chunks(32000) {
-            tx.try_send(
-                frame
-                    .iter()
-                    .flat_map(|&s| sample(s).to_le_bytes())
-                    .collect(),
-            )
-            .map_err(|_| format!("云端{}连接中断或处理过慢", self.task))?;
+        send_pcm_frames(&self.session, pcm, "同传")
+    }
+
+    pub(super) fn next(
+        &self,
+        cancel: &crate::cancellation::CancellationFlag,
+        until: Instant,
+    ) -> Result<Reply, String> {
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                self.session.cancel();
+                return Err("已取消同传".into());
+            }
+            if Instant::now() >= until {
+                self.session.cancel();
+                return Err("云端同传超时".into());
+            }
+            match self.replies.recv_timeout(Duration::from_millis(50)) {
+                Ok(Reply::Error(msg)) => return Err(msg),
+                Ok(r) => return Ok(r),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("云端同传会话已结束".into());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
         }
-        Ok(())
     }
 }
 fn sample(s: f32) -> i16 {
@@ -2318,7 +2512,7 @@ fn sample(s: f32) -> i16 {
 }
 impl Session {
     pub(super) fn open(job: &Job, m: &Choice) -> Result<Self, String> {
-        executable()?;
+        ensure_host_ready();
         let p = &job.settings;
         let mut req = Request {
             extension: m.extension.clone(),
@@ -2376,7 +2570,7 @@ impl Session {
         } else if silence.is_some() {
             // 启用静音断流时初始处于 WaitingForVoice，检测到人声后再建连并回放预缓冲，避免空白期计费。
             Input::Live {
-                proc: None,
+                live: None,
                 req,
                 preroll: std::collections::VecDeque::new(),
                 reconnect_attempts: 0,
@@ -2384,19 +2578,14 @@ impl Session {
                 is_captions: job.page == Page::Captions,
             }
         } else {
-            let proc = Process::start(req.clone())?;
-            if !matches!(
-                proc.next_with_stop(
-                    &cancel,
-                    Some(&job.stop.capture),
-                    Instant::now() + Duration::from_secs(25),
-                )?,
-                Reply::Ready
-            ) {
-                return Err("云端连接失败".into());
-            }
+            let live = LiveStream::start_ready(
+                req.clone(),
+                &cancel,
+                Some(&job.stop.capture),
+                Duration::from_secs(25),
+            )?;
             Input::Live {
-                proc: Some(proc),
+                live: Some(live),
                 req,
                 preroll: std::collections::VecDeque::new(),
                 reconnect_attempts: 0,
@@ -2432,7 +2621,7 @@ impl Session {
     }
 
     fn reconnect_live(
-        proc: &mut Option<Process>,
+        live: &mut Option<LiveStream>,
         req: &Request,
         preroll: &mut std::collections::VecDeque<Vec<f32>>,
         reconnect_attempts: &mut u32,
@@ -2452,7 +2641,7 @@ impl Session {
         {
             *reconnect_attempts = 0;
         }
-        *proc = None;
+        *live = None;
         *connected_since = None;
         let mut last_err = initial_err;
         while *reconnect_attempts < MAX_RECONNECT_ATTEMPTS {
@@ -2478,7 +2667,7 @@ impl Session {
                             continue;
                         }
                     }
-                    *proc = Some(reconnected);
+                    *live = Some(reconnected);
                     *connected_since = Some(Instant::now());
                     if let Some(gate) = silence {
                         gate.reset_silence();
@@ -2507,32 +2696,24 @@ impl Session {
         cancel: &Arc<crate::cancellation::CancellationFlag>,
         stop: Option<&AtomicBool>,
         preroll: &mut std::collections::VecDeque<Vec<f32>>,
-    ) -> Result<Process, String> {
-        let proc = Process::start(req.clone())?;
-        if !matches!(
-            proc.next_with_stop(cancel, stop, Instant::now() + Duration::from_secs(25))?,
-            Reply::Ready
-        ) {
-            return Err("云端连接失败".into());
-        }
+    ) -> Result<LiveStream, String> {
+        let live = LiveStream::start_ready(req.clone(), cancel, stop, Duration::from_secs(25))?;
         while let Some(chunk) = preroll.pop_front() {
-            proc.audio(&chunk)?;
+            live.audio(&chunk)?;
         }
-        Ok(proc)
+        Ok(live)
     }
 
     fn close_live_gracefully(
-        proc: Process,
+        live: LiveStream,
         cancel: &Arc<crate::cancellation::CancellationFlag>,
         out: &mut Output,
         start: &mut u64,
         elapsed: u64,
     ) {
-        if let Some(tx) = proc.input.as_ref() {
-            let _ = tx.try_send(vec![]);
-        }
+        let _ = live.finish();
         let until = Instant::now() + Duration::from_secs(5);
-        while let Ok(reply) = proc.next(cancel, until) {
+        while let Ok(reply) = live.next(cancel, until) {
             if matches!(reply, Reply::Done) {
                 out.partial = None;
                 break;
@@ -2561,14 +2742,14 @@ impl Session {
                 }
             }
             Input::Live {
-                proc,
+                live,
                 req,
                 preroll,
                 reconnect_attempts,
                 connected_since,
                 is_captions,
             } => {
-                if let Some(active) = proc.as_mut() {
+                if let Some(active) = live.as_mut() {
                     let mut stream_err: Option<String> = None;
                     loop {
                         match active.replies.try_recv() {
@@ -2603,7 +2784,7 @@ impl Session {
                                 if *reconnect_attempts > MAX_RECONNECT_ATTEMPTS {
                                     return Err(err);
                                 }
-                                *proc = None;
+                                *live = None;
                                 *connected_since = None;
                                 preroll.clear();
                                 gate.reset_silence();
@@ -2612,7 +2793,7 @@ impl Session {
                                 return Ok(out);
                             }
                             Self::reconnect_live(
-                                proc,
+                                live,
                                 req,
                                 preroll,
                                 reconnect_attempts,
@@ -2633,7 +2814,7 @@ impl Session {
                         .as_mut()
                         .is_some_and(|gate| gate.record_chunk(pcm));
                     if should_disconnect {
-                        if let Some(closing) = proc.take() {
+                        if let Some(closing) = live.take() {
                             Self::close_live_gracefully(
                                 closing,
                                 &self.cancel,
@@ -2660,7 +2841,7 @@ impl Session {
                                 if *reconnect_attempts > MAX_RECONNECT_ATTEMPTS {
                                     return Err(err);
                                 }
-                                *proc = None;
+                                *live = None;
                                 *connected_since = None;
                                 preroll.clear();
                                 gate.reset_silence();
@@ -2669,7 +2850,7 @@ impl Session {
                                 return Ok(out);
                             }
                             Self::reconnect_live(
-                                proc,
+                                live,
                                 req,
                                 preroll,
                                 reconnect_attempts,
@@ -2703,7 +2884,7 @@ impl Session {
                     if voice {
                         match Self::connect_live_with_stop(req, &self.cancel, Some(stop), preroll) {
                             Ok(connected) => {
-                                *proc = Some(connected);
+                                *live = Some(connected);
                                 *connected_since = Some(Instant::now());
                                 if let Some(gate) = self.silence.as_mut() {
                                     gate.reset_silence();
@@ -2734,36 +2915,42 @@ impl Session {
             }
             return Err("没有可识别的音频".into());
         }
-        let (proc, _file, timeout) = match self.input {
-            Input::DirectFile(req) => (Process::start(req)?, None, 1810),
+        match self.input {
+            Input::DirectFile(req) => {
+                let segments = transcribe_file_in_process(req, &self.cancel)?;
+                let mut out = Output::default();
+                consume(&mut out, &mut self.start, elapsed, Reply::Transcript(segments))?;
+                out.partial = None;
+                Ok(out)
+            }
             Input::Wave(file, writer, req) => {
                 writer.finalize().map_err(|e| e.to_string())?;
-                (Process::start(req)?, Some(file), 1810)
+                let segments = transcribe_file_in_process(req, &self.cancel)?;
+                drop(file);
+                let mut out = Output::default();
+                consume(&mut out, &mut self.start, elapsed, Reply::Transcript(segments))?;
+                out.partial = None;
+                Ok(out)
             }
-            Input::Live { proc: None, .. } => {
+            Input::Live { live: None, .. } => {
                 // 静音断流状态下最后一句已在断开前完成提交，正常结束无需重连。
-                return Ok(Output::default());
+                Ok(Output::default())
             }
             Input::Live {
-                proc: Some(proc), ..
+                live: Some(live), ..
             } => {
-                proc.input
-                    .as_ref()
-                    .ok_or("云端识别连接已关闭")?
-                    .try_send(vec![])
-                    .map_err(|_| "云端识别连接中断或处理过慢")?;
-                (proc, None, 20)
+                live.finish()?;
+                let until = Instant::now() + Duration::from_secs(20);
+                let mut out = Output::default();
+                loop {
+                    let reply = live.next(&self.cancel, until)?;
+                    if matches!(reply, Reply::Done) {
+                        out.partial = None;
+                        return Ok(out);
+                    }
+                    consume(&mut out, &mut self.start, elapsed, reply)?;
+                }
             }
-        };
-        let until = Instant::now() + Duration::from_secs(timeout);
-        let mut out = Output::default();
-        loop {
-            let reply = proc.next(&self.cancel, until)?;
-            if matches!(reply, Reply::Done) {
-                out.partial = None;
-                return Ok(out);
-            }
-            consume(&mut out, &mut self.start, elapsed, reply)?;
         }
     }
 }
@@ -3111,7 +3298,7 @@ pub(crate) fn file_recognition_issue(
 }
 
 pub(super) enum Translator<'a> {
-    Sdk(Process),
+    Sdk(host::TranslationSession),
     Service(
         &'a crate::application::Service,
         &'a Preferences,
@@ -3161,6 +3348,7 @@ impl<'a> Translator<'a> {
             return Err("已取消翻译".into());
         }
         if let Some(model) = p.dedicated_translation_for(captions) {
+            ensure_host_ready();
             let pair = wire::Translation {
                 source: languages.source.clone(),
                 target: languages.target.clone(),
@@ -3169,7 +3357,7 @@ impl<'a> Translator<'a> {
             let extra_secrets = model.extra_secrets(job)?;
             let browser_session = model.browser_session(job)?;
             let provider_config = model.provider_config(job);
-            let worker = Process::start(Request {
+            let speech = request_to_speech(Request {
                 extension: model.extension,
                 interpret: None,
                 translation: Some(pair),
@@ -3187,14 +3375,9 @@ impl<'a> Translator<'a> {
                 language_hints: None,
                 diarization_enabled: false,
                 speaker_count: None,
-            })?;
-            if !matches!(
-                worker.next(cancel, Instant::now() + Duration::from_secs(15))?,
-                Reply::Ready
-            ) {
-                return Err("翻译服务未就绪".into());
-            }
-            return Ok(Self::Sdk(worker));
+            });
+            let session = host::TranslationSession::start(speech)?;
+            return Ok(Self::Sdk(session));
         }
         let service = target_svc.ok_or("请先选择翻译服务")?;
         Ok(Self::Service(
@@ -3225,6 +3408,7 @@ impl<'a> Translator<'a> {
         if cancel.load(Ordering::Acquire) {
             return Err("已取消翻译".into());
         }
+        ensure_host_ready();
         let pair = wire::Translation {
             source: languages.source,
             target: languages.target,
@@ -3233,7 +3417,7 @@ impl<'a> Translator<'a> {
         let extra_secrets = model.extra_secrets_in(credentials)?;
         let browser_session = model.browser_session_in(credentials, cancel)?;
         let provider_config = model.provider_config_in(p);
-        let worker = Process::start(Request {
+        let speech = request_to_speech(Request {
             extension: model.extension,
             interpret: None,
             translation: Some(pair),
@@ -3251,14 +3435,9 @@ impl<'a> Translator<'a> {
             language_hints: None,
             diarization_enabled: false,
             speaker_count: None,
-        })?;
-        if !matches!(
-            worker.next(cancel, Instant::now() + Duration::from_secs(15))?,
-            Reply::Ready
-        ) {
-            return Err("翻译服务未就绪".into());
-        }
-        Ok(Translator::Sdk(worker))
+        });
+        let session = host::TranslationSession::start(speech)?;
+        Ok(Translator::Sdk(session))
     }
     pub(super) fn translate(
         &self,
@@ -3280,28 +3459,61 @@ impl<'a> Translator<'a> {
             return Err("不能翻译空文本".into());
         }
         let output = match self {
-            Self::Sdk(worker) => {
+            Self::Sdk(session) => {
                 if text.len() > wire::MAX_HEADER as usize {
                     return Err("翻译文本过长".into());
                 }
-                worker
-                    .input
-                    .as_ref()
-                    .ok_or("翻译工作进程已关闭")?
-                    .try_send(text.as_bytes().to_vec())
-                    .map_err(|_| "翻译工作进程已退出")?;
-                let until = Instant::now() + Duration::from_secs(100);
-                loop {
-                    match worker.next(cancel, until)? {
-                        Reply::TranslationDelta(delta) => {
+                ensure_host_ready();
+                let token = tokio_util::sync::CancellationToken::new();
+                let timed_out = AtomicBool::new(false);
+                let (ev_tx, ev_rx) = mpsc::channel::<String>();
+                let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+                let done_flag = AtomicBool::new(false);
+                let result = std::thread::scope(|scope| {
+                    let done_ref = &done_flag;
+                    let token_run = token.clone();
+                    let worker = scope.spawn(move || {
+                        let _done = ScopeDoneGuard {
+                            flag: done_ref,
+                            tx: Some(done_tx),
+                        };
+                        session.translate(text, token_run, move |delta| {
                             if !delta.is_empty() {
-                                on_delta(&delta);
+                                let _ = ev_tx.send(delta.to_owned());
                             }
-                        }
-                        Reply::Translated(value) => break value,
-                        _ => return Err("翻译响应无效".into()),
+                        })
+                    });
+                    let token_cancel = token.clone();
+                    let token_timeout = token.clone();
+                    let timed_out_ref = &timed_out;
+                    let cancel_ref = cancel.as_ref();
+                    scope.spawn(move || {
+                        watch_cancel_or_timeout(
+                            cancel_ref,
+                            done_ref,
+                            done_rx,
+                            Some(Duration::from_secs(100)),
+                            move || token_cancel.cancel(),
+                            move || {
+                                timed_out_ref.store(true, Ordering::Release);
+                                token_timeout.cancel();
+                            },
+                        );
+                    });
+                    for delta in ev_rx {
+                        on_delta(&delta);
                     }
+                    worker
+                        .join()
+                        .map_err(|_| "翻译工作线程异常退出".to_owned())?
+                });
+                if cancel.load(Ordering::Acquire) {
+                    return Err("已取消翻译".into());
                 }
+                if timed_out.load(Ordering::Acquire) && result.is_err() {
+                    return Err("云端翻译超时".into());
+                }
+                result?
             }
             Self::Service(service, prefs, dir, runtime, languages) => {
                 let payload =
@@ -3578,5 +3790,152 @@ mod tests {
             assert!(msg.contains("当前模型仅支持"), "unexpected message: {msg}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_process_sdk_host_runs_without_sdk_subprocess() {
+        let dir = std::env::temp_dir().join(format!(
+            "sayit-inproc-sdk-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 更新器与 ACP 请求均直接在进程内执行，无需任何 sayit-sdk 子进程。
+        let check = updater_check(
+            "0.1.0-nsh-beta".into(),
+            Some("nsh-beta".into()),
+            dir.clone(),
+        )
+        .unwrap();
+        assert!(matches!(check, wire::UpdaterReply::Disabled { .. }));
+        assert!(acp_request(wire::AcpRequest::Daemon).is_err());
+
+        // 取消标记可立即在进程内短路大模型调用，且不依赖外部 worker。
+        let cancelled = crate::cancellation::CancellationFlag::new(true);
+        let llm_err = sdk_llm_stream(
+            wire::SdkLlmRequest {
+                sdk_llm: true,
+                adapter: "deepseek".into(),
+                model: "deepseek-chat".into(),
+                key: "sk-example".into(),
+                endpoint: None,
+                workspace_id: None,
+                system: String::new(),
+                user: "hello".into(),
+                images: Vec::new(),
+                reasoning: String::new(),
+                web_search: false,
+                non_stream: false,
+            },
+            &cancelled,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(llm_err.contains("已取消"), "unexpected error: {llm_err}");
+
+        // 自定义百炼实例 ID 与 provider_config（含 workspaceId / customizationEndpoint）直接透传到进程内宿主。
+        let custom_provider = "llm-bailian-custom01";
+        crate::services::save_credential_only(
+            dir.clone(),
+            &account(custom_provider),
+            "sk-example-custom",
+        )
+        .unwrap();
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("workspaceId".into(), json!("ws-custom"));
+        cfg.insert(
+            "customizationEndpoint".into(),
+            json!("http://public.example.com/custom"),
+        );
+        let never = crate::cancellation::CancellationFlag::new(false);
+        let sync_err = customization_sync_with_config(
+            Some(dir.clone()),
+            custom_provider,
+            cfg,
+            wire::CustomizationOp::Pull,
+            &never,
+        )
+        .unwrap_err();
+        assert!(
+            sync_err.contains("HTTPS") || sync_err.contains("明文 HTTP"),
+            "expected custom endpoint validation in-process (not unsupported provider), got: {sync_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn customization_and_ocr_honor_cancel_and_workspace_sanitization() {
+        let dir = std::env::temp_dir().join(format!(
+            "sayit-cancel-ws-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let custom_provider = "llm-bailian-custom02";
+        crate::services::save_credential_only(
+            dir.clone(),
+            &account(custom_provider),
+            "sk-example-custom",
+        )
+        .unwrap();
+
+        let cancelled = crate::cancellation::CancellationFlag::new(true);
+        let cancel_err = customization_sync_with_config(
+            Some(dir.clone()),
+            custom_provider,
+            serde_json::Map::new(),
+            wire::CustomizationOp::Pull,
+            &cancelled,
+        )
+        .unwrap_err();
+        assert!(cancel_err.contains("已取消"), "unexpected error: {cancel_err}");
+
+        let mut bad_cfg = serde_json::Map::new();
+        bad_cfg.insert("workspaceId".into(), json!("ws-bad\r\nX-Injected: 1"));
+        let never = crate::cancellation::CancellationFlag::new(false);
+        let ws_err = customization_sync_with_config(
+            Some(dir.clone()),
+            custom_provider,
+            bad_cfg,
+            wire::CustomizationOp::Pull,
+            &never,
+        )
+        .unwrap_err();
+        assert!(ws_err.contains("控制字符"), "unexpected error: {ws_err}");
+
+        let p = Preferences::default();
+        let ocr_err = p
+            .selected_plugin_ocr_cancellable(None, &cancelled)
+            .err()
+            .expect("expected pre-cancelled OCR error");
+        assert!(ocr_err.contains("已取消"), "unexpected error: {ocr_err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn browser_login_manual_close_callback_clears_state_once_without_reentrancy() {
+        let plugin_id = format!("test-login-{}", uuid::Uuid::new_v4().simple());
+        OPEN_LOGIN_PLUGINS
+            .lock()
+            .unwrap()
+            .insert(plugin_id.clone());
+        let alive = Arc::new(AtomicBool::new(true));
+        let called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let called_cb = Arc::clone(&called);
+        let pid_cb = plugin_id.clone();
+        let on_closed: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>> =
+            Arc::new(Mutex::new(Some(Box::new(move || {
+                called_cb.fetch_add(1, Ordering::AcqRel);
+                // 确认回调执行时 OPEN_LOGIN_PLUGINS 锁已释放且已移除当前插件，绝不死锁或重入。
+                assert!(!OPEN_LOGIN_PLUGINS.lock().unwrap().contains(&pid_cb));
+            }))));
+
+        finalize_browser_login_closed(&plugin_id, &alive, &on_closed);
+        finalize_browser_login_closed(&plugin_id, &alive, &on_closed);
+
+        assert!(!alive.load(Ordering::Acquire));
+        assert!(!OPEN_LOGIN_PLUGINS.lock().unwrap().contains(&plugin_id));
+        assert_eq!(called.load(Ordering::Acquire), 1);
     }
 }

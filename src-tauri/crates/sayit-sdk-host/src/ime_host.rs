@@ -6,7 +6,7 @@
 //! 以及基于 `providers::local_llm` 的 AI 语义重排 / 句末续写 / 错拼纠错控制器。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sayit_overlay_core::ime_candidate::{CandidateBadge, CandidateItem as OverlayCandidateItem};
@@ -439,9 +439,75 @@ fn convert_snippets(items: Vec<ImeSnippet>) -> Vec<ImeSnippetEntry> {
 
 // ---------- 静态安装 / 提权 CLI / 资源准备入口 ----------
 
-/// 供 `main()` 顶部调用：若以 `--ime-register` / `--ime-unregister` 提权子命令启动则执行并返回退出码。
+/// 统一校验产品身份与目录隔离边界：
+/// - 正式版允许系统级 TSF 操作（若传入 `data_root` 须为绝对路径）；
+/// - 原生测试版转交 `installer_windows::ensure_nsh_ime_isolated` 强制拦截未隔离 DLL 与跨目录访问；
+/// - 未知产品身份一律拒绝。
+fn ensure_ime_product_allowed(product_id: &str, data_root: Option<&Path>) -> Result<(), String> {
+    match product_id.trim() {
+        crate::nsh_wire::PRODUCT_ID_PRODUCTION => {
+            if let Some(root) = data_root {
+                if !root.is_absolute() {
+                    return Err("输入法数据目录必须为绝对路径".into());
+                }
+            }
+            Ok(())
+        }
+        crate::nsh_wire::NSH_PRODUCT_ID => {
+            installer_windows::ensure_nsh_ime_isolated(product_id, data_root)
+        }
+        other => Err(format!("未知的输入法产品身份「{other}」，已拒绝系统级操作")),
+    }
+}
+
+fn check_cli_subcommand_for_args<I, S>(product_id: &str, args: I) -> Result<bool, (i32, String)>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    match installer_windows::parse_cli_action(args) {
+        Ok(None) => Ok(false),
+        Ok(Some(action)) => {
+            let check_root = match &action {
+                installer_windows::ImeCliAction::Register { source_dir }
+                    if product_id.trim() == crate::nsh_wire::NSH_PRODUCT_ID =>
+                {
+                    Some(source_dir.as_path())
+                }
+                _ => None,
+            };
+            if let Err(err) = ensure_ime_product_allowed(product_id, check_root) {
+                return Err((2, err));
+            }
+            Ok(true)
+        }
+        Err(err) => {
+            if let Err(iso_err) = ensure_ime_product_allowed(product_id, None) {
+                return Err((2, iso_err));
+            }
+            Err((2, err))
+        }
+    }
+}
+
+/// 供 `main()` 顶部调用：按产品身份校验隔离边界；若以 `--ime-register` / `--ime-unregister` 提权子命令启动则执行并返回退出码。
+pub fn handle_cli_subcommand_if_present_for(product_id: &str) -> Option<i32> {
+    let args: Vec<String> = std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    match check_cli_subcommand_for_args(product_id, &args) {
+        Ok(false) => None,
+        Ok(true) => installer_windows::handle_cli_subcommand_if_present(),
+        Err((code, err)) => {
+            eprintln!("[ime-cli] {err}");
+            Some(code)
+        }
+    }
+}
+
+/// 正式版默认入口：以正式版身份检查并执行 `--ime-register` / `--ime-unregister` 提权子命令。
 pub fn handle_cli_subcommand_if_present() -> Option<i32> {
-    installer_windows::handle_cli_subcommand_if_present()
+    handle_cli_subcommand_if_present_for(crate::nsh_wire::PRODUCT_ID_PRODUCTION)
 }
 
 pub fn is_tsf_registered() -> bool {
@@ -453,9 +519,11 @@ pub fn ensure_nsh_ime_isolated(product_id: &str, data_root: Option<&Path>) -> Re
 }
 
 pub fn register_tsf(
+    product_id: &str,
     data_root: &Path,
     mut on_progress: impl FnMut(ImeProgress),
 ) -> Result<bool, String> {
+    ensure_ime_product_allowed(product_id, Some(data_root))?;
     if !data_root.is_absolute() {
         return Err("输入法数据目录必须为绝对路径".into());
     }
@@ -494,7 +562,11 @@ pub fn register_tsf(
     Ok(installer_windows::is_tsf_registered())
 }
 
-pub fn unregister_tsf(mut on_progress: impl FnMut(ImeProgress)) -> Result<bool, String> {
+pub fn unregister_tsf(
+    product_id: &str,
+    mut on_progress: impl FnMut(ImeProgress),
+) -> Result<bool, String> {
+    ensure_ime_product_allowed(product_id, None)?;
     if installer_windows::is_tsf_registered() {
         on_progress(ImeProgress {
             phase: "unregistering".into(),
@@ -534,6 +606,8 @@ pub struct NativeImeHost {
     callbacks: Mutex<ImeHostCallbacks>,
     neural_io: Arc<tokio::sync::Mutex<()>>,
     neural_cancel: Mutex<Option<CancellationToken>>,
+    llm_io: Arc<tokio::sync::Mutex<()>>,
+    llm_gen: Arc<AtomicU64>,
 }
 
 impl Default for NativeImeHost {
@@ -556,6 +630,8 @@ impl NativeImeHost {
             callbacks: Mutex::new(ImeHostCallbacks::default()),
             neural_io: Arc::new(tokio::sync::Mutex::new(())),
             neural_cancel: Mutex::new(None),
+            llm_io: Arc::new(tokio::sync::Mutex::new(())),
+            llm_gen: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -563,30 +639,40 @@ impl NativeImeHost {
         is_tsf_registered()
     }
 
+    pub fn handle_cli_subcommand_if_present_for(product_id: &str) -> Option<i32> {
+        handle_cli_subcommand_if_present_for(product_id)
+    }
+
     pub fn handle_cli_subcommand_if_present() -> Option<i32> {
         handle_cli_subcommand_if_present()
     }
 
     pub fn register_tsf(
+        product_id: &str,
         data_root: &Path,
         on_progress: impl FnMut(ImeProgress),
     ) -> Result<bool, String> {
-        register_tsf(data_root, on_progress)
+        register_tsf(product_id, data_root, on_progress)
     }
 
-    pub fn unregister_tsf(on_progress: impl FnMut(ImeProgress)) -> Result<bool, String> {
-        unregister_tsf(on_progress)
+    pub fn unregister_tsf(
+        product_id: &str,
+        on_progress: impl FnMut(ImeProgress),
+    ) -> Result<bool, String> {
+        unregister_tsf(product_id, on_progress)
     }
 
     /// 启动进程内完整 TSF 输入法服务，返回已监听的 Named Pipe 名称。
     pub fn start(
         &self,
+        product_id: &str,
         data_root: PathBuf,
         settings: ImeSettings,
         snippets: Vec<ImeSnippet>,
         callbacks: ImeHostCallbacks,
         mut on_progress: impl FnMut(ImeProgress),
     ) -> Result<String, String> {
+        ensure_ime_product_allowed(product_id, Some(&data_root))?;
         if !data_root.is_absolute() {
             return Err("输入法数据目录必须为绝对路径".into());
         }
@@ -822,6 +908,7 @@ impl NativeImeHost {
     }
 
     /// 同步专属轻量 0.6B 输入法模型进程生命周期；传 `None` 时自动扫描 `<data_root>/ime/models/`。
+    /// 经 `llm_io` 与递增代次 `llm_gen` 串行化启停，防止快速切换导致旧代次误卸载新模型或覆盖 UI 状态。
     pub fn sync_ime_llm_model(&self, model_path: Option<PathBuf>) {
         let settings = self.sessions.current_settings();
         let should_run = settings.enabled
@@ -833,9 +920,22 @@ impl NativeImeHost {
             .lock()
             .ok()
             .and_then(|c| c.on_dedicated_model_status.clone());
+        let io_lock = Arc::clone(&self.llm_io);
+        let gen_ref = Arc::clone(&self.llm_gen);
         if !should_run {
-            crate::async_rt::spawn_blocking(move || {
-                crate::providers::local_llm::release_ime_model();
+            let generation = self.llm_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            crate::async_rt::spawn(async move {
+                let _guard = io_lock.lock().await;
+                if gen_ref.load(Ordering::Acquire) != generation {
+                    return;
+                }
+                let _ = crate::async_rt::spawn_blocking(
+                    crate::providers::local_llm::release_ime_model,
+                )
+                .await;
+                if gen_ref.load(Ordering::Acquire) != generation {
+                    return;
+                }
                 if let Some(cb) = notify {
                     cb(DedicatedModelUpdate {
                         model_name: None,
@@ -854,10 +954,18 @@ impl NativeImeHost {
         let Some(path) = resolved else {
             return;
         };
+        let generation = self.llm_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let screen_ctx = Arc::clone(&self.screen_context);
         crate::async_rt::spawn(async move {
+            let _guard = io_lock.lock().await;
+            if gen_ref.load(Ordering::Acquire) != generation {
+                return;
+            }
             match crate::providers::local_llm::ensure_ime_model_loaded(path).await {
                 Ok((name, on_gpu)) => {
+                    if gen_ref.load(Ordering::Acquire) != generation {
+                        return;
+                    }
                     if let Some(cb) = &notify {
                         cb(DedicatedModelUpdate {
                             model_name: Some(name),
@@ -887,6 +995,9 @@ impl NativeImeHost {
                     }
                 }
                 Err(err) => {
+                    if gen_ref.load(Ordering::Acquire) != generation {
+                        return;
+                    }
                     crate::application::diagnostics::event(
                         "warn",
                         "imeLlm.loadFailed",
@@ -988,11 +1099,13 @@ impl NativeImeHost {
 
     pub fn stop(&self) {
         self.cancel_neural_load();
+        self.llm_gen.fetch_add(1, Ordering::AcqRel);
         self.sessions.set_enabled(false);
         self.sessions.set_event_observer(None);
         self.sessions.set_candidate_observer(None);
         if let Some(server) = self.server.lock().ok().and_then(|mut g| g.take()) {
-            server.stop_sync();
+            // 同步等待旧 NamedPipeServer 句柄彻底释放，防止紧随其后的重启撞 `first_pipe_instance` 竞态。
+            crate::async_rt::block_on(server.stop_async());
         }
         let engine = self.msime_engine.lock().ok().and_then(|mut g| g.take());
         self.screen_context.clear_all(engine.as_deref());
@@ -1001,7 +1114,13 @@ impl NativeImeHost {
         if let Some(engine) = engine {
             engine.release();
         }
-        crate::providers::local_llm::release_ime_model();
+        let llm_io = Arc::clone(&self.llm_io);
+        crate::async_rt::block_on(async move {
+            let _guard = llm_io.lock().await;
+            let _ =
+                crate::async_rt::spawn_blocking(crate::providers::local_llm::release_ime_model)
+                    .await;
+        });
     }
 
     fn active_msime_engine(&self) -> Option<Arc<MsimeEngine>> {
@@ -1061,5 +1180,120 @@ impl NativeImeHost {
 impl Drop for NativeImeHost {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ime_host_rejects_nsh_beta_and_unknown_product_id_at_all_entry_points() {
+        let beta_root = PathBuf::from(r"C:\Users\example\AppData\Local\com.henjicc.sayit.nshbeta");
+        let prod_root = PathBuf::from(r"C:\Users\example\AppData\Local\com.henjicc.sayit");
+
+        let reg_err = register_tsf(crate::nsh_wire::NSH_PRODUCT_ID, &beta_root, |_| {})
+            .expect_err("测试版不得允许系统级 TSF 注册");
+        assert!(reg_err.contains("sayit-tsf"), "unexpected error: {reg_err}");
+
+        let unreg_err = unregister_tsf(crate::nsh_wire::NSH_PRODUCT_ID, |_| {})
+            .expect_err("测试版不得允许系统级 TSF 卸载");
+        assert!(
+            unreg_err.contains("sayit-tsf"),
+            "unexpected error: {unreg_err}"
+        );
+
+        let host = NativeImeHost::new();
+        let start_err = host
+            .start(
+                crate::nsh_wire::NSH_PRODUCT_ID,
+                beta_root.clone(),
+                ImeSettings::default(),
+                Vec::new(),
+                ImeHostCallbacks::default(),
+                |_| {},
+            )
+            .expect_err("测试版不得启动正式版共享命名管道输入法宿主");
+        assert!(
+            start_err.contains("sayit-tsf"),
+            "unexpected error: {start_err}"
+        );
+
+        assert!(
+            register_tsf("com.example.unknown", &beta_root, |_| {})
+                .unwrap_err()
+                .contains("未知")
+        );
+        assert!(
+            unregister_tsf("com.example.unknown", |_| {})
+                .unwrap_err()
+                .contains("未知")
+        );
+        assert!(
+            host.start(
+                "com.example.unknown",
+                beta_root.clone(),
+                ImeSettings::default(),
+                Vec::new(),
+                ImeHostCallbacks::default(),
+                |_| {},
+            )
+            .unwrap_err()
+            .contains("未知")
+        );
+
+        // CLI 提权子命令守卫：常规启动放行；测试版/未知身份的注册与卸载返回退出码 2；正式版允许执行。
+        assert_eq!(
+            check_cli_subcommand_for_args(crate::nsh_wire::NSH_PRODUCT_ID, ["sayit.exe"]).unwrap(),
+            false
+        );
+        assert_eq!(
+            check_cli_subcommand_for_args(
+                crate::nsh_wire::NSH_PRODUCT_ID,
+                [
+                    "sayit.exe",
+                    "--ime-register",
+                    "--source-dir",
+                    r"C:\Users\example\cache",
+                ],
+            )
+            .unwrap_err()
+            .0,
+            2
+        );
+        assert_eq!(
+            check_cli_subcommand_for_args(
+                crate::nsh_wire::NSH_PRODUCT_ID,
+                ["sayit.exe", "--ime-unregister"],
+            )
+            .unwrap_err()
+            .0,
+            2
+        );
+        assert_eq!(
+            check_cli_subcommand_for_args("com.example.unknown", ["sayit.exe", "--ime-unregister"])
+                .unwrap_err()
+                .0,
+            2
+        );
+        assert_eq!(
+            check_cli_subcommand_for_args(
+                crate::nsh_wire::PRODUCT_ID_PRODUCTION,
+                ["sayit.exe", "--ime-unregister"],
+            )
+            .unwrap(),
+            true
+        );
+        assert!(
+            ensure_ime_product_allowed(
+                crate::nsh_wire::PRODUCT_ID_PRODUCTION,
+                Some(Path::new("relative/ime")),
+            )
+            .is_err()
+        );
+        assert!(
+            ensure_ime_product_allowed(crate::nsh_wire::PRODUCT_ID_PRODUCTION, Some(&prod_root))
+                .is_ok()
+        );
     }
 }

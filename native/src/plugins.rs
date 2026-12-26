@@ -1,11 +1,10 @@
 use super::*;
 use crate::engine::cloud::{
     self,
-    wire::{Connector, Inspection, PackageResult, Packages, Reply},
+    wire::{Connector, Inspection, PackageResult, Packages},
 };
 use nsh_core::file_dialog::{FileFilter, OpenDialog};
 use std::{path::PathBuf, sync::Arc};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 #[path = "../../src-tauri/src/application/model_version.rs"]
@@ -15,87 +14,254 @@ pub const TAB: usize = crate::provider::FIRST + cloud::PROVIDERS.len();
 pub const ICON: &str = "M4.8 3.2h3.8a1.6 1.6 0 0 1 1.6 1.6v3.8a1.6 1.6 0 0 1-1.6 1.6H4.8a1.6 1.6 0 0 1-1.6-1.6V4.8a1.6 1.6 0 0 1 1.6-1.6zM4.8 13.8h3.8q1.6 0 1.6 1.6v3.8q0 1.6-1.6 1.6H4.8q-1.6 0-1.6-1.6v-3.8q0-1.6 1.6-1.6zM15.4 13.8h3.8q1.6 0 1.6 1.6v3.8q0 1.6-1.6 1.6h-3.8q-1.6 0-1.6-1.6v-3.8q0-1.6 1.6-1.6zM16.4 3.5q1-1 2 0l2.1 2.1q1 1 0 2l-2.1 2.1q-1 1-2 0l-2.1-2.1q-1-1 0-2z";
 const DIALOG: (Page, usize) = (Page::Models, 3);
 
+fn packages_to_host(op: Packages) -> sayit_sdk_host::host::PackageOp {
+    use sayit_sdk_host::host::{PackageOp, SecretString};
+    match op {
+        Packages::Scan => PackageOp::Scan,
+        Packages::Catalog => PackageOp::Catalog,
+        Packages::Inspect(path) => PackageOp::Inspect(path),
+        Packages::Install {
+            file,
+            digest,
+            trust,
+            expected_id,
+        } => PackageOp::Install {
+            file,
+            digest,
+            trust,
+            expected_id,
+        },
+        Packages::Official { id, version } => PackageOp::Official { id, version },
+        Packages::OfficialModelManifest { id, version } => {
+            PackageOp::OfficialModelManifest { id, version }
+        }
+        Packages::Remove { id, version } => PackageOp::Remove { id, version },
+        Packages::Enable {
+            id,
+            version,
+            enabled,
+        } => PackageOp::Enable {
+            id,
+            version,
+            enabled,
+        },
+        Packages::RunAction {
+            id,
+            digest,
+            provider,
+            action,
+            config,
+            secrets,
+            browser_session,
+        } => PackageOp::RunAction {
+            id,
+            digest,
+            provider,
+            action,
+            config,
+            secrets: secrets
+                .into_iter()
+                .map(|(k, v)| (k, SecretString::new(v)))
+                .collect(),
+            browser_session: browser_session.map(SecretString::new),
+        },
+        Packages::ClearAllBrowserData => PackageOp::ClearAllBrowserData,
+    }
+}
+
+fn extension_from_host(e: sayit_sdk_host::host::Extension) -> cloud::wire::Extension {
+    cloud::wire::Extension {
+        id: e.id,
+        digest: e.digest,
+        provider: e.provider,
+        display_name: e.display_name,
+        credential_provider: e.credential_provider,
+        secret: e.secret,
+        secret_fields: e.secret_fields,
+        config_fields: e
+            .config_fields
+            .into_iter()
+            .map(|f| cloud::wire::ExtensionField {
+                key: f.key,
+                label: f.label,
+                field_type: f.field_type,
+                secret: f.secret,
+            })
+            .collect(),
+        actions: e.actions,
+        browser_session: e.browser_session,
+        browser_auto_sync: e.browser_auto_sync,
+        supports_customization: e.supports_customization,
+        models: e
+            .models
+            .into_iter()
+            .map(|m| cloud::wire::ExtensionModel {
+                id: m.id,
+                label: m.label,
+                category: m.category,
+                supports_alignment_timestamps: m.supports_alignment_timestamps,
+                scenes: m.scenes,
+            })
+            .collect(),
+        llm_models: e
+            .llm_models
+            .into_iter()
+            .map(|m| cloud::wire::ExtensionLlmModel {
+                id: m.id,
+                label: m.label,
+                reasoning: m.reasoning,
+                web_search: m.web_search,
+                vision: m.vision,
+                model_discovery: m.model_discovery,
+            })
+            .collect(),
+    }
+}
+
+fn connector_from_host(c: sayit_sdk_host::host::Connector) -> Connector {
+    Connector {
+        extension: c.extension.map(extension_from_host),
+        id: c.id,
+        name: c.name,
+        description: c.description,
+        version: c.version,
+        capabilities: c.capabilities,
+        hosts: c.hosts,
+        permissions: c.permissions,
+        notes: c.notes,
+        trust: c.trust,
+        enabled: c.enabled,
+        bytes: c.bytes,
+    }
+}
+
+fn package_result_from_host(res: sayit_sdk_host::host::PackageResult) -> PackageResult {
+    use sayit_sdk_host::host::PackageResult as HostResult;
+    match res {
+        HostResult::Catalog(list) => {
+            PackageResult::Catalog(list.into_iter().map(connector_from_host).collect())
+        }
+        HostResult::Installed(list, errs) => {
+            PackageResult::Installed(list.into_iter().map(connector_from_host).collect(), errs)
+        }
+        HostResult::Preview(i) => PackageResult::Preview(Inspection {
+            plugin: connector_from_host(i.plugin),
+            digest: i.digest,
+            signer: i.signer,
+            previous: i.previous,
+            permissions: i.permissions,
+            credential_provider: i.credential_provider,
+        }),
+        HostResult::ModelPack {
+            id,
+            name,
+            version,
+            description,
+            trust,
+            official_signed,
+            signer,
+            digest,
+            has_embedded_weights,
+            missing_weight_bytes,
+            files,
+            manifest_json,
+        } => PackageResult::ModelPack {
+            id,
+            name,
+            version,
+            description,
+            trust,
+            official_signed,
+            signer,
+            digest,
+            has_embedded_weights,
+            missing_weight_bytes,
+            files,
+            manifest_json,
+        },
+        HostResult::ModelInstalled {
+            id,
+            name,
+            version,
+            missing_download,
+            manifest_json,
+        } => PackageResult::ModelInstalled {
+            id,
+            name,
+            version,
+            missing_download,
+            manifest_json,
+        },
+        HostResult::OfficialModelManifestJson(raw) => PackageResult::OfficialModelManifestJson(raw),
+        HostResult::Action(val) => PackageResult::Action(val),
+    }
+}
+
 fn request(
     op: Packages,
     cancel: Option<Arc<crate::cancellation::CancellationFlag>>,
 ) -> Result<PackageResult, String> {
-    request_with_progress(op, cancel, |_| {})
+    request_host_with_progress(packages_to_host(op), cancel, |_| {})
 }
 
-fn request_with_progress(
-    mut op: Packages,
+fn request_host(
+    op: sayit_sdk_host::host::PackageOp,
+    cancel: Option<Arc<crate::cancellation::CancellationFlag>>,
+) -> Result<PackageResult, String> {
+    request_host_with_progress(op, cancel, |_| {})
+}
+
+fn request_host_with_progress(
+    host_op: sayit_sdk_host::host::PackageOp,
     cancel: Option<Arc<crate::cancellation::CancellationFlag>>,
     mut on_progress: impl FnMut(String),
 ) -> Result<PackageResult, String> {
-    let input = zeroize::Zeroizing::new(serde_json::to_vec(&op).map_err(|e| e.to_string())?);
-    if let Packages::RunAction {
-        secrets,
-        browser_session,
-        ..
-    } = &mut op
+    crate::init_sdk_host();
+    sayit_sdk_host::host::set_ui_locale(crate::i18n::active_tag());
+    if cancel
+        .as_ref()
+        .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
     {
-        for v in secrets.values_mut() {
-            zeroize::Zeroize::zeroize(v);
-        }
-        if let Some(session) = browser_session.as_mut() {
-            zeroize::Zeroize::zeroize(session);
-        }
+        return Err("已取消目录刷新".to_owned());
     }
-    crate::engine::local_runtime()?.block_on(async {
-        let mut child = tokio::process::Command::from(cloud::command()?)
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| format!("启动插件管理失败：{e}"))?;
-        let mut stdin = child.stdin.take().expect("已创建输入管道");
-        stdin.write_all(&input).await.map_err(|e| e.to_string())?;
-        stdin.write_all(b"\n").await.map_err(|e| e.to_string())?;
-        drop(stdin);
-        drop(input);
-        let stdout = child.stdout.take().ok_or("无法读取插件管理输出")?;
-        let mut lines = BufReader::new(stdout).lines();
-        let mut final_reply: Option<Result<PackageResult, String>> = None;
-        loop {
-            let next = if let Some(ref c) = cancel {
-                tokio::select! {
-                    _ = c.cancelled() => return Err("已取消目录刷新".to_owned()),
-                    line = lines.next_line() => line,
-                }
-            } else {
-                lines.next_line().await
+    let Some(cancel) = cancel else {
+        let mut progress = |_percent: u8, message: String| on_progress(message);
+        return sayit_sdk_host::host::packages_run_with_progress(host_op, &mut progress)
+            .map(package_result_from_host);
+    };
+    let (prog_tx, prog_rx) = std::sync::mpsc::channel::<String>();
+    let (done_tx, done_rx) =
+        std::sync::mpsc::sync_channel::<Result<sayit_sdk_host::host::PackageResult, String>>(1);
+    std::thread::Builder::new()
+        .name("nsh-plugin-pkg".into())
+        .spawn(move || {
+            let mut progress = |_percent: u8, message: String| {
+                let _ = prog_tx.send(message);
             };
-            match next.map_err(|e| e.to_string())? {
-                Some(line) => {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    match serde_json::from_str::<Reply>(trimmed) {
-                        Ok(Reply::PackageProgress { message, .. }) => {
-                            on_progress(message);
-                        }
-                        Ok(Reply::Packages(value)) => {
-                            final_reply = Some(Ok(value));
-                            break;
-                        }
-                        Ok(Reply::Error(e)) => {
-                            final_reply = Some(Err(e));
-                            break;
-                        }
-                        _ => {}
-                    }
+            let res = sayit_sdk_host::host::packages_run_with_progress(host_op, &mut progress);
+            let _ = done_tx.send(res);
+        })
+        .map_err(|e| format!("启动插件管理线程失败：{e}"))?;
+    loop {
+        while let Ok(msg) = prog_rx.try_recv() {
+            on_progress(msg);
+        }
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("已取消目录刷新".to_owned());
+        }
+        match done_rx.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(res) => {
+                while let Ok(msg) = prog_rx.try_recv() {
+                    on_progress(msg);
                 }
-                None => break,
+                return res.map(package_result_from_host);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("插件管理线程异常退出".into());
             }
         }
-        let status = child.wait().await.map_err(|e| e.to_string())?;
-        if let Some(reply) = final_reply {
-            return reply;
-        }
-        if !status.success() {
-            return Err("插件管理进程异常退出".into());
-        }
-        Err("无法读取插件管理结果，请检查工作程序版本".into())
-    })
+    }
 }
 
 pub(crate) fn clear_all_browser_data_blocking() {
@@ -153,7 +319,8 @@ fn build_action_op_from_prefs(
     ext: &cloud::wire::Extension,
     action: String,
     cancel: &crate::cancellation::CancellationFlag,
-) -> Result<Packages, String> {
+) -> Result<sayit_sdk_host::host::PackageOp, String> {
+    use sayit_sdk_host::host::{PackageOp, SecretString};
     if p.execution == crate::application::ExecutionMode::Local
         && !matches!(action.as_str(), "clearSession" | "clear-session")
     {
@@ -181,7 +348,7 @@ fn build_action_op_from_prefs(
             if let Some(val) = crate::services::credential(crate::services::directory(), &acc)?
                 && !val.trim().is_empty()
             {
-                secrets.insert(field, val);
+                secrets.insert(field, SecretString::new(val));
             }
         }
         if ext.browser_session {
@@ -197,18 +364,19 @@ fn build_action_op_from_prefs(
                     cancel,
                 )?;
                 if !fresh.trim().is_empty() {
-                    browser_session = Some(fresh.to_string());
+                    browser_session = Some(SecretString(fresh));
                 }
             } else {
                 browser_session = crate::services::credential(
                     crate::services::directory(),
                     &ext.session_account(),
                 )?
-                .filter(|v| !v.trim().is_empty());
+                .filter(|v| !v.trim().is_empty())
+                .map(SecretString::new);
             }
         }
     }
-    Ok(Packages::RunAction {
+    Ok(PackageOp::RunAction {
         id: ext.id.clone(),
         digest: ext.digest.clone(),
         provider: ext.provider.clone(),
@@ -223,7 +391,7 @@ fn build_action_op(
     s: Studio,
     ext: &cloud::wire::Extension,
     action: String,
-) -> Result<Packages, String> {
+) -> Result<sayit_sdk_host::host::PackageOp, String> {
     let prefs = s.prefs.get_untracked();
     let never = crate::cancellation::CancellationFlag::new(false);
     build_action_op_from_prefs(&prefs, s.preview, ext, action, &never)
@@ -267,8 +435,8 @@ pub struct Manager {
     status: Signal<&'static str>,
     progress_text: Signal<String>,
     pub(crate) active: Signal<String>,
-    tx: Stored<mpsc::UnboundedSender<Packages>>,
-    rx: Stored<Option<mpsc::UnboundedReceiver<Packages>>>,
+    tx: Stored<mpsc::UnboundedSender<sayit_sdk_host::host::PackageOp>>,
+    rx: Stored<Option<mpsc::UnboundedReceiver<sayit_sdk_host::host::PackageOp>>>,
 }
 
 impl Manager {
@@ -548,7 +716,7 @@ impl Manager {
             self.close_login_and_wait_opts(Some(&ext.id), true).await;
             let op = build_action_op(s, &ext, "clearSession".into());
             let action_res = match op {
-                Ok(pkg) => nsh_core::element::blocking(move || request(pkg, None))
+                Ok(pkg) => nsh_core::element::blocking(move || request_host(pkg, None))
                     .await
                     .map_err(|e| e.to_string())
                     .and_then(|r| r),
@@ -612,7 +780,7 @@ impl Manager {
                 let _ = self.busy.try_set(false);
                 let _ = self.progress_text.try_set(String::new());
                 match res {
-                    Ok(op) => self.dispatch(op),
+                    Ok(op) => self.dispatch_host(op),
                     Err(err) => {
                         let _ = s.message.try_set(err);
                     }
@@ -621,7 +789,7 @@ impl Manager {
             return;
         }
         match build_action_op(s, &ext, action) {
-            Ok(op) => self.dispatch(op),
+            Ok(op) => self.dispatch_host(op),
             Err(err) => s.message.set(err),
         }
     }
@@ -863,11 +1031,12 @@ impl Manager {
         self.refreshing.get_untracked()
     }
 
-    async fn handle(self, s: Studio, op: Packages) {
+    async fn handle(self, s: Studio, op: sayit_sdk_host::host::PackageOp) {
+        use sayit_sdk_host::host::PackageOp;
         let mut id = String::new();
         let mut removed_id: Option<String> = None;
-        let is_scan_op = matches!(op, Packages::Scan);
-        let is_install_op = matches!(op, Packages::Install { .. } | Packages::Official { .. });
+        let is_scan_op = matches!(op, PackageOp::Scan);
+        let is_install_op = matches!(op, PackageOp::Install { .. } | PackageOp::Official { .. });
         self.last_install_error.set(None);
         let prev_ids: std::collections::HashSet<String> = if is_install_op {
             self.installed
@@ -876,24 +1045,24 @@ impl Manager {
             std::collections::HashSet::new()
         };
         let label = match &op {
-            Packages::Scan => "正在扫描…",
-            Packages::Inspect(_) => "正在校验插件包…",
-            Packages::Install { expected_id, .. } => {
+            PackageOp::Scan => "正在扫描…",
+            PackageOp::Inspect(_) => "正在校验插件包…",
+            PackageOp::Install { expected_id, .. } => {
                 self.close_login_and_wait(None).await;
                 if let Some(eid) = expected_id {
                     id = eid.clone();
                 }
                 "正在安装…"
             }
-            Packages::Official { id: key, .. } => {
+            PackageOp::Official { id: key, .. } => {
                 self.close_login_and_wait(Some(key)).await;
                 id = key.clone();
                 "正在下载并校验官方插件包…"
             }
-            Packages::Catalog | Packages::OfficialModelManifest { .. } => {
+            PackageOp::Catalog | PackageOp::OfficialModelManifest { .. } => {
                 unreachable!("官方目录与模型清单独立刷新")
             }
-            Packages::Enable {
+            PackageOp::Enable {
                 id: key, enabled, ..
             } => {
                 if !enabled {
@@ -902,29 +1071,29 @@ impl Manager {
                 id = key.clone();
                 "正在更新插件状态…"
             }
-            Packages::Remove { id: key, .. } => {
+            PackageOp::Remove { id: key, .. } => {
                 self.close_login_and_wait_opts(Some(key), true).await;
                 removed_id = Some(key.clone());
                 id = key.clone();
                 "正在卸载…"
             }
-            Packages::RunAction { id: key, .. } => {
+            PackageOp::RunAction { id: key, .. } => {
                 id = key.clone();
                 "正在执行插件操作…"
             }
-            Packages::ClearAllBrowserData => "正在清理浏览器数据…",
+            PackageOp::ClearAllBrowserData => "正在清理浏览器数据…",
         };
         self.active.set(id);
         self.status.set(label);
         self.progress_text.set(String::new());
-        let file = if let Packages::Inspect(file) = &op {
+        let file = if let PackageOp::Inspect(file) = &op {
             Some(file.clone())
         } else {
             None
         };
         let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let work = nsh_core::element::blocking(move || {
-            request_with_progress(op, None, |msg| {
+            request_host_with_progress(op, None, |msg| {
                 let _ = prog_tx.send(msg);
             })
         });
@@ -1223,7 +1392,7 @@ impl Manager {
         })
     }
 
-    pub(crate) fn try_dispatch(self, op: Packages) -> bool {
+    fn try_dispatch_host(self, op: sayit_sdk_host::host::PackageOp) -> bool {
         if self.busy.get_untracked() {
             return false;
         }
@@ -1234,6 +1403,12 @@ impl Manager {
             return false;
         }
         true
+    }
+    fn dispatch_host(self, op: sayit_sdk_host::host::PackageOp) {
+        let _ = self.try_dispatch_host(op);
+    }
+    pub(crate) fn try_dispatch(self, op: Packages) -> bool {
+        self.try_dispatch_host(packages_to_host(op))
     }
     pub(crate) fn dispatch(self, op: Packages) {
         let _ = self.try_dispatch(op);

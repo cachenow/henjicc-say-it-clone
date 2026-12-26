@@ -1,11 +1,12 @@
 use super::*;
 use application::ImeSettings;
-use engine::cloud::{
-    self,
-    wire::{ImeControl, ImeWireSettings, ImeWireSnippet},
-};
 use picker::{Picker, dropdown};
-use std::sync::{Arc, Mutex};
+use sayit_sdk_host::ime_host::{
+    CandidateUiUpdate, DedicatedModelUpdate, HotwordEntry, ImeCommitBridge, ImeHostCallbacks,
+    ImeProgress, ImeSnippet, NativeImeHost, NativeScreenContextProvider, NeuralStatusUpdate,
+};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::Duration;
 
 pub const TAB: usize = 7;
 pub const ICON: &str = crate::widgets::KEYBOARD;
@@ -84,10 +85,18 @@ pub(crate) fn ranking_label(ime: &ImeSettings) -> &'static str {
         .map_or("水杉神经重排", |(_, l)| *l)
 }
 
-pub(crate) use crate::engine::cloud::wire::NSH_IME_ISOLATION_BLOCK_REASON as IME_ISOLATION_BLOCK_REASON;
+pub(crate) const IME_ISOLATION_BLOCK_REASON: &str = "当前 Windows TSF 输入法组件（sayit-tsf v0.1.9）硬编码了正式版 CLSID、ProgramData\\SayItIME 与通信管道，尚不具备独立测试版隔离身份。为避免覆盖或卸载正式版输入法及抢占管道，原生测试版已禁用系统注册与后台输入法服务，仅保留本地偏好配置。";
+
+pub(crate) fn ime_isolation_block_reason_for(product_id: &str) -> Option<&'static str> {
+    if product_id == sayit_sdk_host::host::PRODUCT_ID_NSH_BETA {
+        Some(IME_ISOLATION_BLOCK_REASON)
+    } else {
+        None
+    }
+}
 
 pub(crate) fn ime_isolation_block_reason() -> Option<&'static str> {
-    Some(IME_ISOLATION_BLOCK_REASON)
+    ime_isolation_block_reason_for(crate::ID)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,39 +135,106 @@ fn idle_phase() -> String {
 }
 
 pub(crate) fn probe_host_tsf_registered() -> bool {
-    use winreg::RegKey;
-    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
-    const CLSID: &str = "{7C4A91E2-8D35-4F0B-9A6E-2E5B1C8D4A10}";
-    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let clsid_key = format!(r"SOFTWARE\Classes\CLSID\{CLSID}\InprocServer32");
-    let tip_key = format!(r"SOFTWARE\Microsoft\CTF\TIP\{CLSID}");
-    hklm.open_subkey_with_flags(&clsid_key, KEY_READ).is_ok()
-        && hklm.open_subkey_with_flags(&tip_key, KEY_READ).is_ok()
+    sayit_sdk_host::ime_host::is_tsf_registered()
 }
 
-fn build_wire_settings(ime: &ImeSettings) -> ImeWireSettings {
-    ImeWireSettings {
-        enabled: ime.enabled,
-        shuangpin_schema: ime.shuangpin_scheme.clone(),
-        page_size: ime.page_size,
-        fuzzy_pinyin: ime.fuzzy_pinyin,
-        shift_toggle_en: ime.shift_toggle_en,
-        learning_enabled: ime.learning_enabled,
-        autocorrect_enabled: ime.autocorrect_enabled,
-        screen_hotwords_enabled: ime.screen_hotwords_enabled,
-        ranking_mode: ime.ranking_mode.clone(),
-        ai_correction_enabled: ime.ai_correction_enabled,
+static IME_HOST: OnceLock<Arc<NativeImeHost>> = OnceLock::new();
+/// 串行化后台线程中的 `start`/`stop` 生命周期操作，防止异步停止与正在启动的词库加载交错。
+static HOST_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
+
+fn ime_host() -> &'static Arc<NativeImeHost> {
+    IME_HOST.get_or_init(|| Arc::new(NativeImeHost::new()))
+}
+
+/// 供 `delivery.rs` 查询当前活跃的进程内 TSF 语音直提交桥接；输入法服务未运行时返回 `None`。
+pub(crate) fn active_commit_bridge() -> Option<Arc<dyn ImeCommitBridge>> {
+    let host = IME_HOST.get()?;
+    host.is_running().then(|| host.commit_bridge())
+}
+
+#[derive(Clone, Default)]
+struct ImeHostContextSnapshot {
+    blocked_apps: Vec<String>,
+    global_hotwords: Vec<HotwordEntry>,
+    learning_rules: Vec<sayit_sdk_host::LearningRule>,
+}
+
+struct HostScreenContextProvider {
+    snapshot: Arc<RwLock<ImeHostContextSnapshot>>,
+}
+
+impl NativeScreenContextProvider for HostScreenContextProvider {
+    fn blocked_apps(&self) -> Vec<String> {
+        self.snapshot
+            .read()
+            .map(|g| g.blocked_apps.clone())
+            .unwrap_or_default()
+    }
+
+    fn personal_lexicon(&self) -> (Vec<HotwordEntry>, Vec<sayit_sdk_host::LearningRule>) {
+        self.snapshot
+            .read()
+            .map(|g| (g.global_hotwords.clone(), g.learning_rules.clone()))
+            .unwrap_or_default()
+    }
+
+    fn capture_native_text(
+        &self,
+        target: sayit_sdk_host::ActivationTarget,
+        blocked: &[String],
+        cancel: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> sayit_sdk_host::CapturedActiveAppContext {
+        crate::context::capture_ime_context(target, blocked, false, cancel)
+    }
+
+    fn capture_window_ocr(
+        &self,
+        target: sayit_sdk_host::ActivationTarget,
+        blocked: &[String],
+        cancel: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> sayit_sdk_host::CapturedActiveAppContext {
+        crate::context::capture_ime_context(target, blocked, true, cancel)
     }
 }
 
-fn build_wire_snippets(p: &application::Preferences) -> Vec<ImeWireSnippet> {
+enum HostUiEvent {
+    Neural(NeuralStatusUpdate),
+    DedicatedModel(DedicatedModelUpdate),
+}
+
+fn build_host_settings(ime: &ImeSettings) -> sayit_sdk_host::ImeSettings {
+    let ranking_mode = match ime.ranking_mode.trim().to_ascii_lowercase().as_str() {
+        "basic" => sayit_sdk_host::ImeRankingMode::Basic,
+        "sayit" => sayit_sdk_host::ImeRankingMode::Sayit,
+        "hybrid" => sayit_sdk_host::ImeRankingMode::Hybrid,
+        _ => sayit_sdk_host::ImeRankingMode::Msime,
+    };
+    sayit_sdk_host::ImeSettings {
+        enabled: ime.enabled,
+        schema_id: ime.schema_id.clone(),
+        shuangpin_scheme: ime.shuangpin_scheme.clone(),
+        learning_enabled: ime.learning_enabled,
+        autocorrect_enabled: ime.autocorrect_enabled,
+        fuzzy_pinyin: ime.fuzzy_pinyin,
+        shift_toggle_en: ime.shift_toggle_en,
+        page_size: ime.page_size,
+        screen_hotwords_enabled: ime.screen_hotwords_enabled,
+        ranking_mode,
+        ai_completion_enabled: ime.ai_completion_enabled,
+        ai_correction_enabled: ime.ai_correction_enabled,
+        grammar_model_enabled: ime.grammar_model_enabled,
+    }
+    .normalized()
+}
+
+fn build_host_snippets(p: &application::Preferences) -> Vec<ImeSnippet> {
     if !p.snippets_enabled {
         return Vec::new();
     }
     p.snippets
         .iter()
         .filter(|item| item.enabled && !item.content.trim().is_empty())
-        .map(|item| ImeWireSnippet {
+        .map(|item| ImeSnippet {
             trigger: item.trigger.clone(),
             aliases: item.aliases.clone(),
             shortcut_code: item.shortcut_code.clone(),
@@ -167,35 +243,88 @@ fn build_wire_snippets(p: &application::Preferences) -> Vec<ImeWireSnippet> {
         .collect()
 }
 
-fn current_look(p: &application::Preferences) -> (bool, u32, u32) {
-    let is_dark = dark();
-    let bg = p
-        .colors
-        .background
-        .unwrap_or(if is_dark { 0x111114 } else { 0xffffff });
-    (is_dark, p.colors.accent, bg)
+fn build_learning_rules(s: Studio, retention_days: u32) -> Vec<sayit_sdk_host::LearningRule> {
+    s.history
+        .active_rules_for_app("", retention_days)
+        .into_iter()
+        .map(|(id, before, after)| sayit_sdk_host::LearningRule {
+            id: id.to_string(),
+            pair_key: format!("{before}=>{after}"),
+            before_text: before,
+            after_text: after,
+            app_name: String::new(),
+            scope: "global".into(),
+            origin: "observed".into(),
+            status: "active".into(),
+            evidence_count: 1,
+            confirmed_count: 1,
+            negative_count: 0,
+            last_used_at: None,
+            hotword_suggested: false,
+        })
+        .collect()
+}
+
+fn build_host_callbacks(
+    context_snapshot: Arc<RwLock<ImeHostContextSnapshot>>,
+    ev_tx: tokio::sync::mpsc::UnboundedSender<HostUiEvent>,
+) -> ImeHostCallbacks {
+    let neural_tx = ev_tx.clone();
+    let dedicated_tx = ev_tx;
+    ImeHostCallbacks {
+        screen_context: Some(Arc::new(HostScreenContextProvider {
+            snapshot: context_snapshot,
+        })),
+        on_candidate_update: Some(Arc::new(|update| match update {
+            CandidateUiUpdate::Sync {
+                response,
+                caret,
+                ai_hint,
+            } => crate::ime_candidate::sync_candidate_bar(&response, caret, ai_hint),
+            CandidateUiUpdate::MoveCaret(caret) => {
+                crate::ime_candidate::move_candidate_bar_caret(caret);
+            }
+            CandidateUiUpdate::Hide => crate::ime_candidate::hide_candidate_bar(),
+        })),
+        on_pinyin_loaded: Some(Arc::new(|table| {
+            crate::snippets::refresh_pinyin_table_from_ime(table);
+        })),
+        on_neural_status: Some(Arc::new(move |status| {
+            let _ = neural_tx.send(HostUiEvent::Neural(status));
+        })),
+        on_dedicated_model_status: Some(Arc::new(move |status| {
+            let _ = dedicated_tx.send(HostUiEvent::DedicatedModel(status));
+        })),
+    }
+}
+
+fn current_overlay_look(p: &application::Preferences) -> sayit_overlay_core::look::Look {
+    crate::answer::look(dark(), p.theme == 0, p.colors, &p.orb)
 }
 
 #[derive(Clone, Copy)]
 pub struct ImeRuntime {
-    daemon: Stored<Arc<Mutex<Option<cloud::ImeDaemon>>>>,
-    daemon_gen: Stored<u64>,
+    host_gen: Stored<u64>,
+    context_snapshot: Stored<Arc<RwLock<ImeHostContextSnapshot>>>,
     pub phase: Signal<String>,
     pub progress: Signal<Option<(String, u64, u64)>>,
     pub error: Signal<String>,
     pub registered: Signal<bool>,
     pub host_prod_registered: Signal<bool>,
     pub busy: Signal<bool>,
+    pub active_sessions: Signal<usize>,
     pub neural_tier: Signal<Option<String>>,
     pub neural_error: Signal<String>,
+    pub dedicated_model: Signal<Option<String>>,
+    pub dedicated_model_error: Signal<String>,
 }
 
 impl ImeRuntime {
     pub fn new(preview: bool) -> Self {
         let blocked = ime_isolation_block_reason().is_some();
         Self {
-            daemon: stored(Arc::new(Mutex::new(None))),
-            daemon_gen: stored(0),
+            host_gen: stored(0),
+            context_snapshot: stored(Arc::new(RwLock::new(ImeHostContextSnapshot::default()))),
             phase: signal(if blocked {
                 "blocked".into()
             } else if preview {
@@ -208,122 +337,213 @@ impl ImeRuntime {
             registered: signal(!blocked && preview),
             host_prod_registered: signal(false),
             busy: signal(false),
+            active_sessions: signal(0),
             neural_tier: signal((!blocked && preview).then(|| "6x256".into())),
             neural_error: signal(String::new()),
+            dedicated_model: signal(None),
+            dedicated_model_error: signal(String::new()),
         }
+    }
+
+    fn update_context_snapshot(
+        self,
+        s: Studio,
+        blocked_apps: Vec<String>,
+        global_hotwords: Vec<HotwordEntry>,
+        retention_days: u32,
+    ) {
+        let learning_rules = build_learning_rules(s, retention_days);
+        let slot = self.context_snapshot.get();
+        if let Ok(mut guard) = slot.write() {
+            *guard = ImeHostContextSnapshot {
+                blocked_apps,
+                global_hotwords,
+                learning_rules,
+            };
+        }
+    }
+
+    fn refresh_context_snapshot(self, s: Studio) {
+        let (blocked_apps, global_hotwords, retention_days) = s.prefs.with_untracked(|p| {
+            let hotwords = p
+                .hotwords
+                .iter()
+                .map(|h| HotwordEntry {
+                    text: h.text.clone(),
+                    weight: h.weight,
+                })
+                .collect();
+            (
+                p.context_blocked_apps.clone(),
+                hotwords,
+                p.history_prefs.learning_retention_days,
+            )
+        });
+        self.update_context_snapshot(s, blocked_apps, global_hotwords, retention_days);
+    }
+
+    fn reset_runtime_signals(self) {
+        self.phase.try_set(idle_phase());
+        self.progress.try_set(None);
+        self.active_sessions.try_set(0);
+        self.neural_tier.try_set(None);
+        self.neural_error.try_set(String::new());
+        self.dedicated_model.try_set(None);
+        self.dedicated_model_error.try_set(String::new());
     }
 
     pub fn stop_nonblocking(self) {
-        self.daemon_gen.with(|g| *g = g.wrapping_add(1));
-        let slot = self.daemon.get();
-        if let Ok(mut guard) = slot.try_lock()
-            && let Some(daemon) = guard.take()
-        {
-            daemon.stop_in_background();
-        } else {
+        self.host_gen.with(|g| *g = g.wrapping_add(1));
+        crate::ime_candidate::set_action_handler(None);
+        crate::ime_candidate::hide_candidate_bar();
+        if let Some(host) = IME_HOST.get().cloned() {
             let _ = std::thread::Builder::new()
                 .name("ime-stop-bg".into())
                 .spawn(move || {
-                    if let Ok(mut guard) = slot.lock()
-                        && let Some(daemon) = guard.take()
-                    {
-                        daemon.request_stop();
-                        drop(daemon);
-                    }
+                    let _guard = HOST_LIFECYCLE_LOCK
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    host.stop();
                 });
         }
-        self.phase.try_set(idle_phase());
-        self.progress.try_set(None);
-        self.neural_tier.try_set(None);
-        self.neural_error.try_set(String::new());
+        self.reset_runtime_signals();
     }
 
     pub fn is_running(self) -> bool {
-        self.daemon
-            .get()
-            .lock()
-            .ok()
-            .is_some_and(|guard| guard.is_some())
+        IME_HOST.get().is_some_and(|host| host.is_running())
     }
 
     pub async fn stop_and_wait(self) {
-        self.daemon_gen.with(|g| *g = g.wrapping_add(1));
-        let slot = self.daemon.get();
-        let _ = nsh_core::element::blocking(move || {
-            if let Ok(mut guard) = slot.lock()
-                && let Some(daemon) = guard.take()
-            {
-                daemon.request_stop();
-                drop(daemon);
-            }
-        })
-        .await;
-        self.phase.try_set(idle_phase());
-        self.progress.try_set(None);
-        self.neural_tier.try_set(None);
-        self.neural_error.try_set(String::new());
+        self.host_gen.with(|g| *g = g.wrapping_add(1));
+        crate::ime_candidate::set_action_handler(None);
+        crate::ime_candidate::hide_candidate_bar();
+        if let Some(host) = IME_HOST.get().cloned() {
+            let _ = nsh_core::element::blocking(move || {
+                let _guard = HOST_LIFECYCLE_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                host.stop();
+            })
+            .await;
+        }
+        self.reset_runtime_signals();
     }
 
-    fn send_control(self, ctrl: ImeControl) {
-        let slot = self.daemon.get();
+    fn apply_settings(self, next: ImeSettings) {
+        let host_settings = build_host_settings(&next);
         spawn(async move {
-            let dead = nsh_core::element::blocking(move || {
-                if let Ok(mut guard) = slot.lock()
-                    && let Some(daemon) = guard.as_ref()
-                {
-                    if !daemon.is_alive() {
-                        guard.take();
-                        return true;
-                    }
-                    let _ = daemon.send_control(&ctrl);
+            let res = nsh_core::element::blocking(move || {
+                let host = ime_host();
+                if !host.is_running() {
+                    return Ok(false);
                 }
-                false
+                host.update_settings(host_settings)?;
+                Ok::<bool, String>(true)
             })
             .await
-            .unwrap_or(false);
-            if dead && !self.busy.get_untracked() && self.phase.get_untracked() == "ready" {
-                self.phase.try_set("error".into());
-                self.error
-                    .try_set("输入法后台服务已退出，请点击「重新部署」恢复".into());
-                self.neural_tier.try_set(None);
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+            match res {
+                Ok(true) => {}
+                Ok(false) => {
+                    if !self.busy.get_untracked() && self.phase.get_untracked() == "ready" {
+                        self.phase.try_set("error".into());
+                        self.error
+                            .try_set("输入法后台服务已退出，请点击「重新部署」恢复".into());
+                        self.active_sessions.try_set(0);
+                        self.neural_tier.try_set(None);
+                        self.dedicated_model.try_set(None);
+                    }
+                }
+                Err(err) => {
+                    self.error.try_set(err);
+                }
             }
         });
     }
 
-    fn sync_latest_controls(self, s: Studio) {
-        let snap = s.prefs.get_untracked();
-        let (is_dark, accent, bg) = current_look(&snap);
-        self.send_control(ImeControl::UpdateSettings(build_wire_settings(&snap.ime)));
-        self.send_control(ImeControl::UpdateSnippets(build_wire_snippets(&snap)));
-        self.send_control(ImeControl::SetLook {
-            dark: is_dark,
-            accent,
-            bg,
+    fn apply_snippets(self, items: Vec<ImeSnippet>) {
+        spawn(async move {
+            let _ = nsh_core::element::blocking(move || {
+                if let Some(host) = IME_HOST.get()
+                    && host.is_running()
+                {
+                    host.update_snippets(items);
+                }
+            })
+            .await;
         });
     }
 
-    fn attach_event_listener(
+    fn sync_latest_controls(
+        self,
+        s: Studio,
+        started_settings: &sayit_sdk_host::ImeSettings,
+        started_snippets: &[ImeSnippet],
+    ) {
+        self.refresh_context_snapshot(s);
+        let snap = s.prefs.get_untracked();
+        crate::ime_candidate::sync_look(current_overlay_look(&snap));
+        let latest_settings = build_host_settings(&snap.ime);
+        if latest_settings != *started_settings {
+            self.apply_settings(snap.ime.clone());
+        }
+        let latest_snippets = build_host_snippets(&snap);
+        if latest_snippets != started_snippets {
+            self.apply_snippets(latest_snippets);
+        }
+    }
+
+    fn attach_host_event_listener(
         self,
         s: Studio,
         epoch: u64,
-        mut ev_rx: tokio::sync::mpsc::UnboundedReceiver<cloud::ImeDaemonEvent>,
+        mut ev_rx: tokio::sync::mpsc::UnboundedReceiver<HostUiEvent>,
     ) {
         spawn(async move {
-            while let Some(ev) = ev_rx.recv().await {
-                if self.daemon_gen.get() != epoch {
+            loop {
+                if self.host_gen.get() != epoch {
                     break;
                 }
-                match ev {
-                    cloud::ImeDaemonEvent::NeuralStatus { tier, error } => {
-                        self.neural_tier.try_set(tier);
-                        self.neural_error.try_set(error.unwrap_or_default());
+                tokio::select! {
+                    ev = ev_rx.recv() => {
+                        if self.host_gen.get() != epoch {
+                            break;
+                        }
+                        let Some(ev) = ev else {
+                            break;
+                        };
+                        match ev {
+                            HostUiEvent::Neural(status) => {
+                                self.neural_tier.try_set(status.tier);
+                                self.neural_error.try_set(status.error.unwrap_or_default());
+                            }
+                            HostUiEvent::DedicatedModel(status) => {
+                                if status.on_gpu && status.model_name.is_some() {
+                                    self.dedicated_model.try_set(status.model_name);
+                                    self.dedicated_model_error.try_set(String::new());
+                                } else {
+                                    self.dedicated_model.try_set(None);
+                                    self.dedicated_model_error
+                                        .try_set(status.error.unwrap_or_default());
+                                }
+                            }
+                        }
                     }
-                    cloud::ImeDaemonEvent::Exited => {
-                        if self.daemon_gen.get() == epoch
-                            && !self.busy.get_untracked()
-                            && self.phase.get_untracked() == "ready"
-                        {
+                    _ = timer(Duration::from_secs(2)) => {
+                        if self.host_gen.get() != epoch {
+                            break;
+                        }
+                        if self.busy.get_untracked() || self.phase.get_untracked() != "ready" {
+                            continue;
+                        }
+                        let Some(host) = IME_HOST.get() else {
+                            break;
+                        };
+                        if !host.is_running() {
+                            self.active_sessions.try_set(0);
                             self.neural_tier.try_set(None);
+                            self.dedicated_model.try_set(None);
                             if s.prefs.with_untracked(|p| p.ime.enabled) {
                                 self.phase.try_set("error".into());
                                 self.error.try_set(
@@ -332,8 +552,12 @@ impl ImeRuntime {
                             } else {
                                 self.phase.try_set("idle".into());
                             }
+                            break;
                         }
-                        break;
+                        let count = host.active_sessions();
+                        if self.active_sessions.get_untracked() != count {
+                            self.active_sessions.try_set(count);
+                        }
                     }
                 }
             }
@@ -358,49 +582,58 @@ impl ImeRuntime {
             self.phase.try_set("error".into());
             return;
         };
-        let epoch = self.daemon_gen.with(|g| {
+        let epoch = self.host_gen.with(|g| {
             *g = g.wrapping_add(1);
             *g
         });
         self.busy.try_set(true);
         self.error.try_set(String::new());
+        self.active_sessions.try_set(0);
         self.neural_tier.try_set(None);
         self.neural_error.try_set(String::new());
+        self.dedicated_model.try_set(None);
+        self.dedicated_model_error.try_set(String::new());
         self.phase.try_set("starting".into());
         self.progress.try_set(None);
+
+        self.refresh_context_snapshot(s);
         let prefs_snap = s.prefs.get_untracked();
-        let wire_settings = build_wire_settings(&prefs_snap.ime);
-        let wire_snippets = build_wire_snippets(&prefs_snap);
-        let (is_dark, accent, bg) = current_look(&prefs_snap);
-        let slot = self.daemon.get();
+        crate::ime_candidate::sync_look(current_overlay_look(&prefs_snap));
+        let host_settings = build_host_settings(&prefs_snap.ime);
+        let host_snippets = build_host_snippets(&prefs_snap);
+        let started_settings = host_settings.clone();
+        let started_snippets = host_snippets.clone();
         let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
-        self.attach_event_listener(s, epoch, ev_rx);
+        let callbacks = build_host_callbacks(self.context_snapshot.get(), ev_tx);
+        self.attach_host_event_listener(s, epoch, ev_rx);
+
         spawn(async move {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let slot_run = slot.clone();
             let work = nsh_core::element::blocking(move || {
-                if let Ok(mut guard) = slot_run.lock()
-                    && let Some(prev) = guard.take()
-                {
-                    prev.request_stop();
-                    drop(prev);
-                }
-                let daemon = cloud::ImeDaemon::start(
+                let _guard = HOST_LIFECYCLE_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let host = Arc::clone(ime_host());
+                let action_host = Arc::clone(&host);
+                crate::ime_candidate::set_action_handler(Some(Arc::new(move |action| {
+                    action_host.handle_candidate_bar_action(action);
+                })));
+                let res = host.start(
+                    crate::ID,
                     data_root,
-                    wire_settings,
-                    wire_snippets,
-                    is_dark,
-                    accent,
-                    bg,
-                    |phase, filename, downloaded, total| {
-                        let _ = tx.send((phase, filename, downloaded, total));
+                    host_settings,
+                    host_snippets,
+                    callbacks,
+                    |p: ImeProgress| {
+                        let _ = tx.send((p.phase, p.filename, p.downloaded_bytes, p.total_bytes));
                     },
-                    move |ev| {
-                        let _ = ev_tx.send(ev);
-                    },
-                )?;
-                if let Ok(mut guard) = slot_run.lock() {
-                    *guard = Some(daemon);
+                );
+                if let Err(err) = res {
+                    if !host.is_running() {
+                        crate::ime_candidate::set_action_handler(None);
+                        crate::ime_candidate::hide_candidate_bar();
+                    }
+                    return Err(err);
                 }
                 Ok::<(), String>(())
             });
@@ -416,13 +649,27 @@ impl ImeRuntime {
             };
             self.progress.try_set(None);
             self.busy.try_set(false);
+            if self.host_gen.get() != epoch {
+                return;
+            }
             match res {
                 Ok(()) => {
+                    let host = ime_host();
                     self.registered.try_set(true);
                     self.phase.try_set("ready".into());
                     self.error.try_set(String::new());
-                    // 补发启动期间用户可能修改过的配置、短语与主题。
-                    self.sync_latest_controls(s);
+                    self.active_sessions.try_set(host.active_sessions());
+                    let neural = host.neural_status();
+                    if self.neural_tier.get_untracked().is_none() && neural.tier.is_some() {
+                        self.neural_tier.try_set(neural.tier);
+                    }
+                    if self.dedicated_model.get_untracked().is_none()
+                        && let Some(model) = host.dedicated_model()
+                    {
+                        self.dedicated_model.try_set(Some(model));
+                    }
+                    // 补发启动期间用户可能修改过的配置、短语、词库快照与主题。
+                    self.sync_latest_controls(s, &started_settings, &started_snippets);
                     if let Some(msg) = on_ready_msg {
                         s.message.try_set(msg.into());
                     }
@@ -463,61 +710,71 @@ impl ImeRuntime {
             self.phase.try_set("error".into());
             return;
         };
-        let epoch = self.daemon_gen.with(|g| {
+        let epoch = self.host_gen.with(|g| {
             *g = g.wrapping_add(1);
             *g
         });
         self.busy.try_set(true);
         self.error.try_set(String::new());
+        self.active_sessions.try_set(0);
         self.neural_tier.try_set(None);
         self.neural_error.try_set(String::new());
+        self.dedicated_model.try_set(None);
+        self.dedicated_model_error.try_set(String::new());
         self.phase.try_set("downloading".into());
         self.progress.try_set(None);
+
+        self.refresh_context_snapshot(s);
         let prefs_snap = s.prefs.get_untracked();
-        let mut wire_settings = build_wire_settings(&prefs_snap.ime);
-        wire_settings.enabled = true;
-        let wire_snippets = build_wire_snippets(&prefs_snap);
-        let (is_dark, accent, bg) = current_look(&prefs_snap);
-        let slot = self.daemon.get();
+        crate::ime_candidate::sync_look(current_overlay_look(&prefs_snap));
+        let mut host_settings = build_host_settings(&prefs_snap.ime);
+        host_settings.enabled = true;
+        let host_snippets = build_host_snippets(&prefs_snap);
+        let started_settings = host_settings.clone();
+        let started_snippets = host_snippets.clone();
         let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
-        self.attach_event_listener(s, epoch, ev_rx);
+        let callbacks = build_host_callbacks(self.context_snapshot.get(), ev_tx);
+        self.attach_host_event_listener(s, epoch, ev_rx);
+
         spawn(async move {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let slot_run = slot.clone();
             let work = nsh_core::element::blocking(move || {
-                // 先执行下载与提权注册，失败时不破坏原有运行态；确认成功后替换服务进程。
-                let registered = cloud::ime_register(
-                    data_root.clone(),
-                    |phase, filename, downloaded, total| {
-                        let _ = tx.send((phase, filename, downloaded, total));
+                // 先执行下载与提权注册，失败时不破坏原有运行态；确认成功后替换进程内输入法宿主。
+                let registered = sayit_sdk_host::ime_host::register_tsf(
+                    crate::ID,
+                    &data_root,
+                    |p: ImeProgress| {
+                        let _ = tx.send((p.phase, p.filename, p.downloaded_bytes, p.total_bytes));
                     },
                 )?;
                 if !registered {
                     return Err("系统输入法注册未完成，请重试".into());
                 }
                 let _ = tx.send(("starting".into(), String::new(), 0, 0));
-                if let Ok(mut guard) = slot_run.lock()
-                    && let Some(prev) = guard.take()
-                {
-                    prev.request_stop();
-                    drop(prev);
-                }
-                let daemon = cloud::ImeDaemon::start(
+                let _guard = HOST_LIFECYCLE_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let host = Arc::clone(ime_host());
+                let action_host = Arc::clone(&host);
+                crate::ime_candidate::set_action_handler(Some(Arc::new(move |action| {
+                    action_host.handle_candidate_bar_action(action);
+                })));
+                let res = host.start(
+                    crate::ID,
                     data_root,
-                    wire_settings,
-                    wire_snippets,
-                    is_dark,
-                    accent,
-                    bg,
-                    |phase, filename, downloaded, total| {
-                        let _ = tx.send((phase, filename, downloaded, total));
+                    host_settings,
+                    host_snippets,
+                    callbacks,
+                    |p: ImeProgress| {
+                        let _ = tx.send((p.phase, p.filename, p.downloaded_bytes, p.total_bytes));
                     },
-                    move |ev| {
-                        let _ = ev_tx.send(ev);
-                    },
-                )?;
-                if let Ok(mut guard) = slot_run.lock() {
-                    *guard = Some(daemon);
+                );
+                if let Err(err) = res {
+                    if !host.is_running() {
+                        crate::ime_candidate::set_action_handler(None);
+                        crate::ime_candidate::hide_candidate_bar();
+                    }
+                    return Err(err);
                 }
                 Ok::<(), String>(())
             });
@@ -533,13 +790,27 @@ impl ImeRuntime {
             };
             self.progress.try_set(None);
             self.busy.try_set(false);
+            if self.host_gen.get() != epoch {
+                return;
+            }
             match res {
                 Ok(()) => {
+                    let host = ime_host();
                     self.registered.try_set(true);
                     self.phase.try_set("ready".into());
                     self.error.try_set(String::new());
+                    self.active_sessions.try_set(host.active_sessions());
+                    let neural = host.neural_status();
+                    if self.neural_tier.get_untracked().is_none() && neural.tier.is_some() {
+                        self.neural_tier.try_set(neural.tier);
+                    }
+                    if self.dedicated_model.get_untracked().is_none()
+                        && let Some(model) = host.dedicated_model()
+                    {
+                        self.dedicated_model.try_set(Some(model));
+                    }
                     s.prefs.update(|p| p.ime.enabled = true);
-                    self.sync_latest_controls(s);
+                    self.sync_latest_controls(s, &started_settings, &started_snippets);
                     s.message.try_set(
                         if is_redeploy {
                             "说吧输入法已重新部署并就绪"
@@ -552,18 +823,17 @@ impl ImeRuntime {
                 Err(err) => {
                     let still_reg = probe_host_tsf_registered();
                     self.registered.try_set(still_reg);
-                    let daemon_still_alive = slot
-                        .lock()
-                        .ok()
-                        .and_then(|g| g.as_ref().map(|d| d.is_alive()))
-                        .unwrap_or(false);
+                    let host_alive = self.is_running();
                     if is_redeploy {
                         // 重新部署失败（例如取消 UAC）不误关原本已启用的偏好。
-                        self.phase.try_set(if daemon_still_alive {
+                        self.phase.try_set(if host_alive {
                             "ready".into()
                         } else {
                             "error".into()
                         });
+                        if host_alive {
+                            self.active_sessions.try_set(ime_host().active_sessions());
+                        }
                         self.error.try_set(err);
                     } else {
                         self.phase.try_set("error".into());
@@ -606,21 +876,23 @@ impl ImeRuntime {
         self.error.try_set(String::new());
         self.phase.try_set("unregistering".into());
         self.progress.try_set(None);
-        let slot = self.daemon.get();
         spawn(async move {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let slot_run = slot.clone();
             let work = nsh_core::element::blocking(move || {
                 // 先提权卸载，用户取消 UAC 或卸载失败时不提前杀死正在工作的输入法服务。
-                let still_registered = cloud::ime_unregister(|phase, filename, downloaded, total| {
-                    let _ = tx.send((phase, filename, downloaded, total));
-                })?;
-                if !still_registered
-                    && let Ok(mut guard) = slot_run.lock()
-                    && let Some(prev) = guard.take()
-                {
-                    prev.request_stop();
-                    drop(prev);
+                let still_registered =
+                    sayit_sdk_host::ime_host::unregister_tsf(crate::ID, |p: ImeProgress| {
+                        let _ = tx.send((p.phase, p.filename, p.downloaded_bytes, p.total_bytes));
+                    })?;
+                if !still_registered {
+                    crate::ime_candidate::set_action_handler(None);
+                    crate::ime_candidate::hide_candidate_bar();
+                    let _guard = HOST_LIFECYCLE_LOCK
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(host) = IME_HOST.get() {
+                        host.stop();
+                    }
                 }
                 Ok::<bool, String>(still_registered)
             });
@@ -636,25 +908,19 @@ impl ImeRuntime {
             };
             self.progress.try_set(None);
             self.busy.try_set(false);
-            let daemon_alive = slot
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|d| d.is_alive()))
-                .unwrap_or(false);
+            let host_alive = self.is_running();
             match res {
                 Ok(false) => {
-                    self.daemon_gen.with(|g| *g = g.wrapping_add(1));
+                    self.host_gen.with(|g| *g = g.wrapping_add(1));
                     self.registered.try_set(false);
-                    self.phase.try_set("idle".into());
                     self.error.try_set(String::new());
-                    self.neural_tier.try_set(None);
-                    self.neural_error.try_set(String::new());
+                    self.reset_runtime_signals();
                     s.prefs.update(|p| p.ime.enabled = false);
                     s.message.try_set("已停用并移除说吧输入法".into());
                 }
                 Ok(true) => {
                     self.registered.try_set(true);
-                    self.phase.try_set(if daemon_alive {
+                    self.phase.try_set(if host_alive {
                         "ready".into()
                     } else {
                         "error".into()
@@ -663,7 +929,7 @@ impl ImeRuntime {
                 }
                 Err(err) => {
                     self.registered.try_set(probe_host_tsf_registered());
-                    self.phase.try_set(if daemon_alive {
+                    self.phase.try_set(if host_alive {
                         "ready".into()
                     } else {
                         "error".into()
@@ -683,6 +949,7 @@ pub fn watch(s: Studio) {
     if s.preview {
         return;
     }
+    s.ime.refresh_context_snapshot(s);
     let prod_reg = probe_host_tsf_registered();
     s.ime.host_prod_registered.set(prod_reg);
     if let Some(reason) = ime_isolation_block_reason()
@@ -711,8 +978,7 @@ pub fn watch(s: Studio) {
             return;
         }
         if s.ime.phase.get_untracked() == "ready" {
-            s.ime
-                .send_control(ImeControl::UpdateSettings(build_wire_settings(&next)));
+            s.ime.apply_settings(next);
         }
     });
 
@@ -720,21 +986,45 @@ pub fn watch(s: Studio) {
     effect(move || {
         let _ = snippets_sig.get();
         if s.ime.phase.get_untracked() == "ready" {
-            let items = s.prefs.with_untracked(build_wire_snippets);
-            s.ime.send_control(ImeControl::UpdateSnippets(items));
+            let items = s.prefs.with_untracked(build_host_snippets);
+            s.ime.apply_snippets(items);
         }
     });
 
-    let look_sig = computed(move || (dark(), s.prefs.with(|p| p.colors)));
+    let context_prefs_sig = computed(move || {
+        s.prefs.with(|p| {
+            (
+                p.context_blocked_apps.clone(),
+                p.hotwords.clone(),
+                p.history_prefs.learning_retention_days,
+            )
+        })
+    });
+    effect(move || {
+        let (blocked_apps, hotwords, retention_days) = context_prefs_sig.get();
+        s.history.items.with(|_| {});
+        let global_hotwords = hotwords
+            .into_iter()
+            .map(|h| HotwordEntry {
+                text: h.text,
+                weight: h.weight,
+            })
+            .collect();
+        s.ime
+            .update_context_snapshot(s, blocked_apps, global_hotwords, retention_days);
+    });
+
+    let look_sig = computed(move || {
+        (
+            dark(),
+            s.prefs.with(|p| (p.theme == 0, p.colors, p.orb.clone(), p.ui_locale.clone())),
+        )
+    });
     effect(move || {
         let _ = look_sig.get();
         if s.ime.phase.get_untracked() == "ready" {
-            let (is_dark, accent, bg) = s.prefs.with_untracked(current_look);
-            s.ime.send_control(ImeControl::SetLook {
-                dark: is_dark,
-                accent,
-                bg,
-            });
+            let look = s.prefs.with_untracked(current_overlay_look);
+            crate::ime_candidate::sync_look(look);
         }
     });
 
@@ -809,6 +1099,7 @@ fn ranking_status_note(
     neural_tier: Option<&str>,
     neural_error: &str,
     dedicated_model: Option<&str>,
+    dedicated_error: &str,
 ) -> Option<String> {
     let neural = matches!(ime.ranking_mode.as_str(), "msime" | "hybrid");
     let semantic = matches!(ime.ranking_mode.as_str(), "sayit" | "hybrid");
@@ -838,6 +1129,10 @@ fn ranking_status_note(
         let semantic_msg = match dedicated_model {
             Some(model_name) => crate::i18n::t(&format!(
                 "说吧 AI 自动重排当前使用专用模型：{model_name}。"
+            ))
+            .into_owned(),
+            None if !dedicated_error.is_empty() => crate::i18n::t(&format!(
+                "说吧 AI 专用模型未就绪：{dedicated_error}"
             ))
             .into_owned(),
             None => crate::i18n::t("说吧 AI 自动重排需要已加载的本地 GPU 模型。").into_owned(),
@@ -891,10 +1186,10 @@ pub fn panel(s: Studio) -> View {
                         .disabled(move || isolated_blocked || s.ime.busy.get()),
                     )
                     .tooltip(tip(if isolated_blocked {
-                            IME_ISOLATION_BLOCK_REASON
-                        } else {
-                            "默认关闭的可选功能。开启后将下载拼音词库并请求一次 Windows 管理员授权，无需重启即可在语言栏切换；关闭后自动移除语言栏条目。"
-                        })),
+                        IME_ISOLATION_BLOCK_REASON
+                    } else {
+                        "默认关闭的可选功能。开启后将下载拼音词库并请求一次 Windows 管理员授权，无需重启即可在语言栏切换；关闭后自动移除语言栏条目。"
+                    })),
                 )
                 .when(isolated_blocked, |v| {
                     v.child(dynamic(move || {
@@ -949,6 +1244,7 @@ pub fn panel(s: Studio) -> View {
                     let progress = s.ime.progress.get();
                     let err = s.ime.error.get();
                     let reg = s.ime.registered.get();
+                    let active_sessions = s.ime.active_sessions.get();
                     view()
                         .gap(px(6.))
                         .when_some(
@@ -1017,7 +1313,9 @@ pub fn panel(s: Studio) -> View {
                         .when(err.is_empty() && enabled && phase == "ready", |v| {
                             v.child(
                                 line(
-                                    "水杉引擎已就绪（活跃会话 0），按 Win + 空格切换到「说吧输入法」",
+                                    format!(
+                                        "水杉引擎已就绪（活跃会话 {active_sessions}），按 Win + 空格切换到「说吧输入法」"
+                                    ),
                                     12.,
                                     t.subtle,
                                 )
@@ -1138,8 +1436,10 @@ pub fn panel(s: Studio) -> View {
                                                 || s.ime.phase.get() == "ready";
                                             let tier = s.ime.neural_tier.get();
                                             let nerr = s.ime.neural_error.get();
+                                            let dedicated_live = s.ime.dedicated_model.get();
+                                            let dedicated_err = s.ime.dedicated_model_error.get();
                                             let note = s.prefs.with(|p| {
-                                                let dedicated =
+                                                let fallback_local =
                                                     (s.available().local(p.selection.local_polish)
                                                         == crate::engine::Model::Current)
                                                         .then(|| p.selection.local_polish.label());
@@ -1148,7 +1448,10 @@ pub fn panel(s: Studio) -> View {
                                                     ready,
                                                     tier.as_deref(),
                                                     &nerr,
-                                                    dedicated,
+                                                    dedicated_live
+                                                        .as_deref()
+                                                        .or(fallback_local),
+                                                    &dedicated_err,
                                                 )
                                             });
                                             match note {
@@ -1236,8 +1539,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ime_isolation_block_reason_tracks_product_id_dynamically() {
+        assert_eq!(
+            ime_isolation_block_reason_for(sayit_sdk_host::host::PRODUCT_ID_NSH_BETA),
+            Some(IME_ISOLATION_BLOCK_REASON)
+        );
+        assert_eq!(
+            ime_isolation_block_reason_for(sayit_sdk_host::host::PRODUCT_ID_PRODUCTION),
+            None
+        );
+        assert_eq!(
+            ime_isolation_block_reason().is_some(),
+            crate::ID == sayit_sdk_host::host::PRODUCT_ID_NSH_BETA
+        );
+    }
+
+    #[test]
     fn ime_lifecycle_blocks_system_registration_and_pipe_while_unisolated() {
-        let reason = ime_isolation_block_reason().expect("当前未隔离 DLL 必须处于隔离禁用状态");
+        let reason = ime_isolation_block_reason_for(sayit_sdk_host::host::PRODUCT_ID_NSH_BETA)
+            .expect("测试版产品 ID 必须处于隔离禁用状态");
 
         // 启动自动恢复、启用、重新部署全部受阻，绝不覆盖/抢占正式版。
         assert!(matches!(
@@ -1258,7 +1578,41 @@ mod tests {
             plan_ime_action(ImeLifecycleAction::Disable, reason),
             ImeActionPlan::LocalDisableOnly
         );
-        // 停止或重置运行时后，隔离状态下阶段必须保持 blocked 而不回退为 idle。
-        assert_eq!(idle_phase(), "blocked");
+        assert_eq!(
+            idle_phase(),
+            if ime_isolation_block_reason().is_some() {
+                "blocked"
+            } else {
+                "idle"
+            }
+        );
+    }
+
+    #[test]
+    fn build_host_settings_maps_ranking_modes_and_normalizes_bounds() {
+        let mut ime = ImeSettings::default();
+        ime.enabled = true;
+        ime.page_size = 99;
+        ime.ranking_mode = "hybrid".into();
+        let host = build_host_settings(&ime);
+        assert!(host.enabled);
+        assert_eq!(host.page_size, 9);
+        assert_eq!(host.ranking_mode, sayit_sdk_host::ImeRankingMode::Hybrid);
+
+        ime.ranking_mode = "sayit".into();
+        assert_eq!(
+            build_host_settings(&ime).ranking_mode,
+            sayit_sdk_host::ImeRankingMode::Sayit
+        );
+        ime.ranking_mode = "basic".into();
+        assert_eq!(
+            build_host_settings(&ime).ranking_mode,
+            sayit_sdk_host::ImeRankingMode::Basic
+        );
+        ime.ranking_mode = "unknown".into();
+        assert_eq!(
+            build_host_settings(&ime).ranking_mode,
+            sayit_sdk_host::ImeRankingMode::Msime
+        );
     }
 }

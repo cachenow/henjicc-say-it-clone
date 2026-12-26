@@ -1,4 +1,4 @@
-# Windows development launcher. Use -Screenshot <new.png> for a hidden preview.
+﻿# Windows development launcher. Use -Screenshot <new.png> for a hidden preview.
 param(
     [switch]$Tray,
     [ValidateNotNullOrEmpty()][string]$Screenshot,
@@ -21,7 +21,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Cannot locate the main checkout.' }
 $root = Split-Path $common
 $previousTarget = $env:CARGO_TARGET_DIR
 $previousModels = $env:SAYIT_DEV_MODELS
-$exe = $worker = $asrRuntime = $null
+$exe = $asrRuntime = $null
 try {
     $env:CARGO_TARGET_DIR = Join-Path $root 'src-tauri/target'
     $env:SAYIT_DEV_MODELS = Join-Path $root 'model-packs/files'
@@ -46,17 +46,12 @@ try {
     $dir = Split-Path $exe
     $runtime = Join-Path $env:CARGO_TARGET_DIR 'debug'
     if (!$Screenshot) {
-        # SDK 与桌面后端共用源码。只复制本次构建的程序，工作进程入口在窗口初始化前返回。
+        $legacySdk = Join-Path $dir 'sayit-sdk.exe'
+        if (Test-Path -LiteralPath $legacySdk) {
+            Remove-Item -LiteralPath $legacySdk -Force -ErrorAction SilentlyContinue
+        }
         $backend = Join-Path $PSScriptRoot '../src-tauri/Cargo.toml'
         $workerTarget = Join-Path $target 'sdk'
-        cargo build --locked --manifest-path $backend --bin say-it --target-dir $workerTarget --message-format=json |
-            ForEach-Object {
-                $item = $_ | ConvertFrom-Json
-                if ($item.reason -eq 'compiler-message' -and $item.message.level -eq 'error') { Write-Host $item.message.rendered }
-                if ($item.reason -eq 'compiler-artifact' -and $item.target.name -eq 'say-it' -and $item.executable) { $worker = $item.executable }
-            }
-        if ($LASTEXITCODE -ne 0 -or !$worker) { throw 'SDK worker build failed.' }
-        Copy-Item -LiteralPath $worker -Destination (Join-Path $dir 'sayit-sdk.exe')
         $mcpBin = $null
         cargo build --locked --manifest-path $backend --bin sayit-mcp --target-dir $workerTarget --message-format=json |
             ForEach-Object {
@@ -111,6 +106,19 @@ foreach ($name in $libraries) {
         }
     } elseif ($name -ne 'sayit-llm.exe' -and !(Test-Path -LiteralPath $dest)) {
         throw "Missing $name in src-tauri/target/debug. Prepare the Windows speech runtime first."
+    }
+}
+$contextProbeCandidates = @(
+    (Join-Path $checkoutRoot 'src-tauri/binaries/context-probe-x86_64-pc-windows-msvc.exe'),
+    (Join-Path $root 'src-tauri/binaries/context-probe-x86_64-pc-windows-msvc.exe'),
+    (Join-Path $root 'src-tauri/target/release/context-probe.exe'),
+    (Join-Path $runtime 'context-probe.exe')
+)
+$contextProbeSource = $contextProbeCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if ($contextProbeSource) {
+    $contextProbeDest = Join-Path $dir 'context-probe.exe'
+    if (!(Test-Path -LiteralPath $contextProbeDest) -or (Get-Item -LiteralPath $contextProbeSource).LastWriteTimeUtc -ne (Get-Item -LiteralPath $contextProbeDest).LastWriteTimeUtc) {
+        Copy-Item -LiteralPath $contextProbeSource -Destination $contextProbeDest
     }
 }
 if ($BuildOnly) {

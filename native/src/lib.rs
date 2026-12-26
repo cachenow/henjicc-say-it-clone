@@ -64,6 +64,8 @@ mod history;
 mod history_db;
 pub mod i18n;
 #[cfg(windows)]
+mod ime_candidate;
+#[cfg(windows)]
 mod ime_panel;
 #[cfg(any(windows, target_os = "macos"))]
 mod intent_panel;
@@ -414,11 +416,67 @@ pub fn SayIt() -> impl IntoElement {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn init_sdk_host() {
+    static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    INIT.get_or_init(|| {
+        if let Some(handle) = crate::engine::local_runtime_handle() {
+            sayit_sdk_host::configure_runtime_handle(handle);
+        }
+        sayit_sdk_host::local_llm::configure_engine_path(crate::engine::resolve_llm_engine_path());
+
+        #[cfg(target_os = "macos")]
+        let clear_macos_webkit_hosts = Some(std::sync::Arc::new(|hosts: &[String]| {
+            let _ = crate::macos_native::clear_webkit_browsing_data_for_hosts(hosts);
+        })
+            as std::sync::Arc<dyn Fn(&[String]) + Send + Sync>);
+        #[cfg(not(target_os = "macos"))]
+        let clear_macos_webkit_hosts = None;
+
+        #[cfg(target_os = "macos")]
+        let macos_preferred_language = Some(std::sync::Arc::new(
+            crate::macos_native::system_preferred_language,
+        )
+            as std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>);
+        #[cfg(not(target_os = "macos"))]
+        let macos_preferred_language = None;
+
+        sayit_sdk_host::install_hooks(sayit_sdk_host::HostHooks {
+            diagnostics_event: Some(std::sync::Arc::new(|level, event, payload| {
+                crate::dlog!("[{level}] {event}: {payload}");
+            })),
+            dev_trace_mark: Some(std::sync::Arc::new(|name, data| {
+                crate::dlog!("[dev_trace] {name}: {data}");
+            })),
+            data_root: Some(std::sync::Arc::new(
+                crate::settings_ext::cached_effective_data_dir,
+            )),
+            is_migrating: Some(std::sync::Arc::new(
+                crate::settings_ext::is_data_root_op_active,
+            )),
+            is_obs_port: Some(std::sync::Arc::new(|port| port == 57321 || port == 57322)),
+            is_model_yielded: None,
+            clear_macos_webkit_hosts,
+            macos_preferred_language,
+            read_clipboard: Some(std::sync::Arc::new(|| {
+                crate::snippets::render_content("{{clipboard}}")
+            })),
+            debug_log: Some(std::sync::Arc::new(|tag, msg| {
+                crate::dlog!("[{tag}] {msg}");
+            })),
+        });
+        sayit_sdk_host::host::set_ui_locale(crate::i18n::active_tag());
+    });
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 fn desktop_app() -> AnyElement {
+    let _ = crate::settings_ext::effective_data_dir();
+    init_sdk_host();
     let s = Studio::new(true);
     i18n::set_active(i18n::resolve(
         &s.prefs.with_untracked(|p| p.ui_locale.clone()),
     ));
+    sayit_sdk_host::host::set_ui_locale(i18n::active_tag());
     overlay_host::start();
     answer::attach(s);
     cleanup(system_mute::restore_system_mute_if_active);
@@ -525,6 +583,7 @@ fn desktop_app() -> AnyElement {
             (app_updates, model_updates, plugin_updates),
         ) = tray_state.get();
         i18n::set_active(loc);
+        sayit_sdk_host::host::set_ui_locale(i18n::active_tag());
         let tr = |zh: &str, hant: &str, en: &str| match loc {
             i18n::Locale::ZhHans => zh.to_owned(),
             i18n::Locale::ZhHant => hant.to_owned(),
@@ -774,6 +833,10 @@ fn desktop_app() -> AnyElement {
         });
     }
     cleanup(|| {
+        crate::engine::cloud::acp_shutdown_daemon();
+        crate::engine::release_local_llm(None);
+        #[cfg(windows)]
+        crate::context::probe::shutdown();
         indicator::finish(None);
         orb::shutdown();
         subtitle_overlay::hide();

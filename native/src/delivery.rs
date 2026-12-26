@@ -1151,17 +1151,134 @@ fn fallback_to_clipboard(job: &Job, delivered: &str, inject_error: &str) -> Resu
 }
 
 #[cfg(windows)]
+static VOICE_SUPPRESSION_EPOCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// 听写与助手语音会话期间按递增 `epoch` 抑制原生输入法候选条，防止与语音悬浮指示器重叠。
+#[cfg(windows)]
+pub(crate) struct VoiceImeSuppressionGuard {
+    epoch: u64,
+}
+
+#[cfg(windows)]
+impl VoiceImeSuppressionGuard {
+    pub(crate) fn enter() -> Self {
+        let epoch = VOICE_SUPPRESSION_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+        crate::ime_candidate::begin_voice_dictation_suppression(epoch);
+        Self { epoch }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for VoiceImeSuppressionGuard {
+    fn drop(&mut self) {
+        crate::ime_candidate::end_voice_dictation_suppression(self.epoch);
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoiceDeliveryTrack {
+    NativeIme,
+    Clipboard,
+}
+
+/// 听写终稿与内置输入法原生上屏的双轨自动降级控制器（对齐正式版 `dictation/ime_bridge.rs`）：
+/// - 录音期间的实时识别预览统一留在原生悬浮胶囊，绝不向目标输入框写入未定 TSF 组合串，
+///   避免 Chromium/Electron 等宿主在切窗失焦时强行固化半截未润色文本造成重复粘贴；
+/// - 终稿交付时，若前台仍处于原绑定的非密码框说吧输入法会话且为单行文本，
+///   直接通过 TSF `commit_voice_text` 落字，全程不覆写系统剪贴板；
+/// - 若含换行、焦点已切走或原生提交失败，无缝降级至剪贴板粘贴或 Unicode 发送路径。
+#[cfg(windows)]
+struct VoiceImeSession {
+    track: VoiceDeliveryTrack,
+    bridge: Option<std::sync::Arc<dyn sayit_sdk_host::ime_host::ImeCommitBridge>>,
+    target_hwnd: Option<u64>,
+    bound_session_id: Option<u64>,
+}
+
+#[cfg(windows)]
+impl VoiceImeSession {
+    fn new(
+        bridge: Option<std::sync::Arc<dyn sayit_sdk_host::ime_host::ImeCommitBridge>>,
+        target_hwnd: Option<u64>,
+        allow_native: bool,
+    ) -> Self {
+        let bound_session_id = if allow_native {
+            bridge
+                .as_ref()
+                .and_then(|b| b.active_ime_session_for_foreground(target_hwnd))
+        } else {
+            None
+        };
+        let track = if bound_session_id.is_some() {
+            VoiceDeliveryTrack::NativeIme
+        } else {
+            VoiceDeliveryTrack::Clipboard
+        };
+        Self {
+            track,
+            bridge,
+            target_hwnd,
+            bound_session_id,
+        }
+    }
+
+    fn is_native(&self) -> bool {
+        self.track == VoiceDeliveryTrack::NativeIme && self.bound_session_id.is_some()
+    }
+
+    #[cfg(test)]
+    fn track(&self) -> VoiceDeliveryTrack {
+        self.track
+    }
+
+    fn try_commit(&mut self, final_text: &str) -> Result<bool, String> {
+        if self.track != VoiceDeliveryTrack::NativeIme {
+            return Ok(false);
+        }
+        let (Some(bridge), Some(sid)) = (self.bridge.as_ref(), self.bound_session_id) else {
+            self.track = VoiceDeliveryTrack::Clipboard;
+            return Ok(false);
+        };
+        if final_text.is_empty() {
+            return Ok(true);
+        }
+        // Chromium/Electron 等宿主的 TSF SetText 会截断多行文本，降级交由剪贴板粘贴完整内容。
+        if final_text.contains('\n') || final_text.contains('\r') {
+            self.track = VoiceDeliveryTrack::Clipboard;
+            return Ok(false);
+        }
+        if !bridge.is_ime_session_active_for_foreground(sid, self.target_hwnd) {
+            self.track = VoiceDeliveryTrack::Clipboard;
+            return Ok(false);
+        }
+        match bridge.commit_voice_text(sid, final_text) {
+            Ok(()) => {
+                self.track = VoiceDeliveryTrack::Clipboard;
+                Ok(true)
+            }
+            Err(err) => {
+                self.track = VoiceDeliveryTrack::Clipboard;
+                Err(err)
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 fn deliver_or_fallback(
     job: &Job,
     target: Target,
     text: &str,
     allow_reactivate: bool,
+    voice_ime: Option<&mut VoiceImeSession>,
 ) -> Result<bool, String> {
     let delivered = delivered_text(text);
     if delivered.trim().is_empty() {
         return Err("没有识别到语音".into());
     }
-    match target.insert_active(job, delivered, allow_reactivate) {
+    match target.insert_active(job, delivered, allow_reactivate, voice_ime) {
         Ok(()) => Ok(true),
         Err(err) => fallback_to_clipboard(job, delivered, &err),
     }
@@ -1353,6 +1470,7 @@ pub fn assistant(
     if !Target::foreground().is_some_and(|now| now.same_window(target)) {
         return Err("输入焦点已改变".into());
     }
+    let _ime_suppression = VoiceImeSuppressionGuard::enter();
     let cancelled = || job.cancel.load(Ordering::Acquire);
 
     if task == Task::Ask {
@@ -1499,7 +1617,7 @@ pub fn assistant(
         job.tx
             .send(Event::Processing(engine::Stage::Output))
             .map_err(|e| e.to_string())?;
-        if deliver_or_fallback(&job, target, &result, false)? && track {
+        if deliver_or_fallback(&job, target, &result, false, None)? && track {
             remember(&job, target, anchor, delivered_text(&result))?;
         }
         return Ok(Event::Complete(Ok(result)));
@@ -1634,7 +1752,7 @@ pub fn assistant(
             job.tx
                 .send(Event::Processing(engine::Stage::Output))
                 .map_err(|e| e.to_string())?;
-            if deliver_or_fallback(&job, target, delivered, false)? && track {
+            if deliver_or_fallback(&job, target, delivered, false, None)? && track {
                 remember(&job, target, None, delivered)?;
             }
             return Ok(Event::Complete(Ok(result)));
@@ -1835,7 +1953,7 @@ impl WindowRead {
         let session = std::sync::Arc::downgrade(&active);
         let plugin_ocr = job
             .settings
-            .selected_plugin_ocr(job.credentials.as_deref())?;
+            .selected_plugin_ocr_cancellable(job.credentials.as_deref(), &job.cancel)?;
         let defer_plugin = plugin_ocr.is_some();
         let cancel = job.cancel.clone();
         std::thread::Builder::new()
@@ -1860,10 +1978,11 @@ impl WindowRead {
                         && pending()
                 };
                 let read = match BUSY.try_lock() {
-                    Ok(_guard) => crate::context::capture_or_recognize_window(
+                    Ok(_guard) => crate::context::capture_or_recognize_window_cancellable(
                         expected.target.window as isize,
                         &expected.app_name,
                         defer_plugin,
+                        &cancel,
                         valid,
                     ),
                     Err(_) => Err("文字识别仍忙，已跳过本次看屏识词"),
@@ -1934,6 +2053,7 @@ pub fn run(
     profile_id: Option<String>,
     trace: Option<crate::engine::trace::Trace>,
 ) -> Result<Event, String> {
+    let _ime_suppression = VoiceImeSuppressionGuard::enter();
     let no_target_window = target.window == 0;
     let own_window = !no_target_window && target.is_own_process();
     let same_target = !no_target_window && Target::foreground().is_some_and(|now| now.same_window(target));
@@ -1958,6 +2078,15 @@ pub fn run(
         job.settings.save_history = false;
         let _ = job.tx.send(Event::SensitiveSession);
     }
+    let allow_native_ime = !no_target_window
+        && !own_window
+        && !target_is_sensitive
+        && !matches!(origin, Origin::Orb | Origin::Shake | Origin::Rapid);
+    let mut voice_ime = VoiceImeSession::new(
+        crate::ime_panel::active_commit_bridge(),
+        (!no_target_window).then_some(target.window as u64),
+        allow_native_ime,
+    );
     let matched_profile = if let Some(pid) = profile_id.as_deref() {
         match job
             .settings
@@ -2607,7 +2736,7 @@ pub fn run(
     let deliver_result: Result<bool, String> = if no_target_window {
         fallback_to_clipboard(job, delivered, "当前没有可输入的目标窗口")
     } else {
-        deliver_or_fallback(job, target, &text, allow_reactivate)
+        deliver_or_fallback(job, target, &text, allow_reactivate, Some(&mut voice_ime))
     };
     if let Some(trace) = trace {
         let trace_outcome = match &deliver_result {
@@ -3269,13 +3398,30 @@ impl Target {
         self.ensure_foreground(false)
     }
 
-    fn insert_active(self, job: &Job, text: &str, allow_reactivate: bool) -> Result<(), String> {
+    fn insert_active(
+        self,
+        job: &Job,
+        text: &str,
+        allow_reactivate: bool,
+        voice_ime: Option<&mut VoiceImeSession>,
+    ) -> Result<(), String> {
         if text.trim().is_empty() {
             return Err("没有可输入的文字".into());
         }
         self.prepare_for_injection(allow_reactivate, !job.settings.paste, &job.cancel)?;
         // 与正式版对齐：注入前同步收起胶囊，避免文字已上屏后胶囊残留；注入失败时剪贴板兜底会重新弹出提示。
         crate::indicator::hide_before_inject();
+        // 轨道 A：前台仍处于原绑定的非密码框说吧输入法会话且为单行文本时，直接原生 Commit 上屏（不动剪贴板）；
+        // 含换行、焦点已切走或推送失败时无缝降级至轨道 B 剪贴板粘贴或 Unicode 发送。
+        if let Some(ime) = voice_ime
+            && ime.is_native()
+            && matches!(ime.try_commit(text), Ok(true))
+        {
+            return job
+                .tx
+                .send(Event::Delivered(None))
+                .map_err(|e| e.to_string());
+        }
         if job.settings.paste {
             let value = paste_value(text)?;
             // 对齐正式版 commands::dictation::inject_text_inner：使用异步恢复的 paste_text，
@@ -4034,5 +4180,132 @@ mod tests {
 
         assert!(verify_live_target(&expected, &valid_probe, true, false).is_err());
         assert!(verify_live_target(&expected, &valid_probe, false, true).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn voice_ime_session_commits_single_line_and_falls_back_on_multiline_switch_or_error() {
+        use sayit_sdk_host::ime_host::ImeCommitBridge;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        use std::sync::{Arc, Mutex};
+
+        struct MockBridge {
+            active: AtomicBool,
+            focused_sid: AtomicU64,
+            expected_hwnd: Mutex<Option<u64>>,
+            fail_commit: AtomicBool,
+            events: Mutex<Vec<String>>,
+        }
+
+        impl MockBridge {
+            fn new(active: bool, sid: u64, hwnd: Option<u64>) -> Arc<Self> {
+                Arc::new(Self {
+                    active: AtomicBool::new(active),
+                    focused_sid: AtomicU64::new(sid),
+                    expected_hwnd: Mutex::new(hwnd),
+                    fail_commit: AtomicBool::new(false),
+                    events: Mutex::new(Vec::new()),
+                })
+            }
+
+            fn events(&self) -> Vec<String> {
+                self.events.lock().unwrap().clone()
+            }
+        }
+
+        impl ImeCommitBridge for MockBridge {
+            fn active_ime_session_for_foreground(&self, foreground_hwnd: Option<u64>) -> Option<u64> {
+                if !self.active.load(Ordering::Acquire) {
+                    return None;
+                }
+                let sid = self.focused_sid.load(Ordering::Acquire);
+                if sid == 0 {
+                    return None;
+                }
+                let expected = *self.expected_hwnd.lock().unwrap();
+                let matched = match (expected, foreground_hwnd) {
+                    (Some(e), Some(fg)) => e == fg,
+                    _ => true,
+                };
+                matched.then_some(sid)
+            }
+
+            fn is_ime_session_active_for_foreground(
+                &self,
+                session_id: u64,
+                foreground_hwnd: Option<u64>,
+            ) -> bool {
+                self.active_ime_session_for_foreground(foreground_hwnd) == Some(session_id)
+            }
+
+            fn push_voice_composition(
+                &self,
+                session_id: u64,
+                text: &str,
+                cursor: i32,
+            ) -> Result<(), String> {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("sid{session_id}:comp:{text}:{cursor}"));
+                Ok(())
+            }
+
+            fn commit_voice_text(&self, session_id: u64, text: &str) -> Result<(), String> {
+                if self.fail_commit.load(Ordering::Acquire)
+                    || !self.active.load(Ordering::Acquire)
+                    || self.focused_sid.load(Ordering::Acquire) != session_id
+                {
+                    return Err("commit failed".into());
+                }
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("sid{session_id}:commit:{text}"));
+                Ok(())
+            }
+
+            fn cancel_voice_composition(&self, session_id: u64) -> Result<(), String> {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("sid{session_id}:cancel"));
+                Ok(())
+            }
+        }
+
+        // 单行文本原生提交成功，零组合串干扰。
+        let bridge = MockBridge::new(true, 1, Some(1001));
+        let mut session = VoiceImeSession::new(Some(bridge.clone()), Some(1001), true);
+        assert_eq!(session.track(), VoiceDeliveryTrack::NativeIme);
+        assert_eq!(session.try_commit("你好，世界！").unwrap(), true);
+        assert_eq!(bridge.events(), vec!["sid1:commit:你好，世界！"]);
+
+        // 多行文本自动降级至剪贴板，不调用 TSF。
+        let bridge_ml = MockBridge::new(true, 1, Some(1001));
+        let mut session_ml = VoiceImeSession::new(Some(bridge_ml.clone()), Some(1001), true);
+        assert_eq!(session_ml.try_commit("第一行\n第二行").unwrap(), false);
+        assert_eq!(session_ml.track(), VoiceDeliveryTrack::Clipboard);
+        assert!(bridge_ml.events().is_empty());
+
+        // 焦点切换至新会话时自动降级。
+        let bridge_sw = MockBridge::new(true, 1, Some(1001));
+        let mut session_sw = VoiceImeSession::new(Some(bridge_sw.clone()), Some(1001), true);
+        bridge_sw.focused_sid.store(2, Ordering::Release);
+        assert_eq!(session_sw.try_commit("切窗文本").unwrap(), false);
+        assert_eq!(session_sw.track(), VoiceDeliveryTrack::Clipboard);
+        assert!(bridge_sw.events().is_empty());
+
+        // 原生提交报错时降级并向上返回 Err 以便记录/兜底。
+        let bridge_err = MockBridge::new(true, 1, Some(1001));
+        let mut session_err = VoiceImeSession::new(Some(bridge_err.clone()), Some(1001), true);
+        bridge_err.fail_commit.store(true, Ordering::Release);
+        assert!(session_err.try_commit("失败降级").is_err());
+        assert_eq!(session_err.track(), VoiceDeliveryTrack::Clipboard);
+
+        // 输入法未运行时直接停留在剪贴板轨道。
+        let mut session_none = VoiceImeSession::new(None, Some(1001), true);
+        assert_eq!(session_none.track(), VoiceDeliveryTrack::Clipboard);
+        assert_eq!(session_none.try_commit("测试").unwrap(), false);
     }
 }
