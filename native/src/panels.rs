@@ -182,25 +182,50 @@ pub(crate) fn pref(s: Studio, name: &'static str, key: fn(&mut Preferences) -> &
     )
 }
 
+pub(crate) fn pref_hint(
+    s: Studio,
+    name: &'static str,
+    hint: impl Into<String>,
+    key: fn(&mut Preferences) -> &mut bool,
+) -> View {
+    toggle_hint(
+        name,
+        hint,
+        move || *key(&mut s.prefs.get()),
+        move || {
+            s.prefs.update(|p| {
+                let v = key(p);
+                *v = !*v;
+            })
+        },
+    )
+}
+
+fn select_control(
+    s: Studio,
+    name: &str,
+    options: &[&str],
+    key: fn(&mut Preferences) -> &mut usize,
+) -> View {
+    fitted_segments(
+        options,
+        move || *key(&mut s.prefs.get()),
+        move |i| {
+            reveal();
+            s.prefs.update(|p| *key(p) = i)
+        },
+    )
+    .when(name == "外观色调", |v| v.w(px(205.)))
+    .max_w(relative(0.74))
+}
+
 fn select(
     s: Studio,
     name: &str,
     options: &[&str],
     key: fn(&mut Preferences) -> &mut usize,
 ) -> View {
-    row(
-        name,
-        fitted_segments(
-            options,
-            move || *key(&mut s.prefs.get()),
-            move |i| {
-                reveal();
-                s.prefs.update(|p| *key(p) = i)
-            },
-        )
-        .when(name == "外观色调", |v| v.w(px(205.)))
-        .max_w(relative(0.74)),
-    )
+    row(name, select_control(s, name, options, key))
 }
 
 fn setting(
@@ -257,19 +282,23 @@ fn ai(s: Studio, pro: bool) -> View {
                         move |n| s.prefs.update(|p| p.polish_min_chars = n),
                     );
                     slide(
-                        row("最少文本长度", control).tooltip(tooltip_box(
-                            text(move || {
-                                crate::i18n::t(&format!(
-                                    "少于 {} 个字符时只做本地处理。自动识别选区指令或在非输入区域提问时不受此限制。",
-                                    minimum()
-                                ))
-                                .into_owned()
-                            })
-                            .font_family(FONT)
-                            .text_size(px(12.))
-                            .line_height(nsh_core::LineHeight::Multiple(1.45))
-                            .text_color(rgb(theme().fg)),
-                        )),
+                        row_tooltip(
+                            "最少文本长度",
+                            tooltip_box(
+                                text(move || {
+                                    crate::i18n::t(&format!(
+                                        "少于 {} 个字符时只做本地处理。自动识别选区指令或在非输入区域提问时不受此限制。",
+                                        minimum()
+                                    ))
+                                    .into_owned()
+                                })
+                                .font_family(FONT)
+                                .text_size(px(12.))
+                                .line_height(nsh_core::LineHeight::Multiple(1.45))
+                                .text_color(rgb(theme().fg)),
+                            ),
+                            control,
+                        ),
                         -4.,
                         true,
                         180.,
@@ -336,39 +365,37 @@ fn ai(s: Studio, pro: bool) -> View {
                     .child(glyph(NEXT, t.muted, 14.))
             }),
         ))
-        .child(
-            row(
-                "快捷短语",
-                dynamic(move || {
-                    let t = theme();
-                    let (enabled, active) = s.prefs.with(|p| {
-                        (
-                            p.snippets_enabled,
-                            p.snippets.iter().filter(|v| v.enabled).count(),
-                        )
-                    });
-                    let (label, color) = if !enabled {
-                        ("已关闭".to_owned(), t.muted)
-                    } else if active > 0 {
-                        (format!("{active} 条"), t.accent)
-                    } else {
-                        ("去添加".to_owned(), t.muted)
-                    };
-                    action(&label, move || s.modal.set(Some((Page::Lexicon, 3))))
-                        .px(px(6.))
-                        .mr(px(-6.))
-                        .gap(px(6.))
-                        .hover(move |v| v.bg(t.surface_bg()))
-                        .child(line(label, 13., color).min_w(px(0.)).truncate())
-                        .child(glyph(NEXT, t.muted, 14.))
-                }),
-            )
-            .tooltip(tip(if cfg!(target_os = "macos") {
-                    "说出自定义触发词，跳过润色直接展开整段多行内容。"
+        .child(row_hint(
+            "快捷短语",
+            if cfg!(target_os = "macos") {
+                "说出自定义触发词，跳过润色直接展开整段多行内容。"
+            } else {
+                "说出自定义触发词或在说吧输入法中敲打字短码，直接展开整段多行内容。"
+            },
+            dynamic(move || {
+                let t = theme();
+                let (enabled, active) = s.prefs.with(|p| {
+                    (
+                        p.snippets_enabled,
+                        p.snippets.iter().filter(|v| v.enabled).count(),
+                    )
+                });
+                let (label, color) = if !enabled {
+                    ("已关闭".to_owned(), t.muted)
+                } else if active > 0 {
+                    (format!("{active} 条"), t.accent)
                 } else {
-                    "说出自定义触发词或在说吧输入法中敲打字短码，直接展开整段多行内容。"
-                })),
-        )
+                    ("去添加".to_owned(), t.muted)
+                };
+                action(&label, move || s.modal.set(Some((Page::Lexicon, 3))))
+                    .px(px(6.))
+                    .mr(px(-6.))
+                    .gap(px(6.))
+                    .hover(move |v| v.bg(t.surface_bg()))
+                    .child(line(label, 13., color).min_w(px(0.)).truncate())
+                    .child(glyph(NEXT, t.muted, 14.))
+            }),
+        ))
 }
 
 pub(crate) fn execution_segments(s: Studio) -> View {
@@ -395,17 +422,15 @@ fn execution_mode(s: Studio) -> View {
     let blocked = move || s.mode_switch_locked();
     let options = execution_segments(s);
     view()
-        .child(
-            row(
-                "运行模式",
-                view()
-                    .w(px(194.))
-                    .max_w(relative(0.74))
-                    .disabled(blocked)
-                    .child(options),
-            )
-            .tooltip(tip("分别记住自定义、纯本地、纯云端的模型组合，切回自定义自动还原原搭配。")),
-        )
+        .child(row_hint(
+            "运行模式",
+            "分别记住自定义、纯本地、纯云端的模型组合，切回自定义自动还原原搭配。",
+            view()
+                .w(px(194.))
+                .max_w(relative(0.74))
+                .disabled(blocked)
+                .child(options),
+        ))
         .child(dynamic(move || {
             match mode.get() {
                 Custom => view(),
@@ -1365,33 +1390,29 @@ fn translation(s: Studio, pro: bool) -> View {
             .child(dropdown(s, Picker::TargetLanguage(Page::Captions)))
     };
     view()
-        .child(
-            row(
-                title,
-                switch(title, enabled, move || {
-                    reveal();
-                    s.prefs.update(|p| p.style.translate = !p.style.translate)
-                }),
-            )
-            .tooltip(tip("每句话识别完成后自动翻译。")),
-        )
+        .child(row_hint(
+            title,
+            "每句话识别完成后自动翻译。",
+            switch(title, enabled, move || {
+                reveal();
+                s.prefs.update(|p| p.style.translate = !p.style.translate)
+            }),
+        ))
         .child(when(enabled, move || {
             fields().pt(px(2.)).when(pro, |v| {
-                v.child(
-                    row(
-                        "显示方式",
-                        segments(
-                            &["双语", "仅译文"],
-                            move || s.prefs.with(|p| usize::from(p.style.translation_only)),
-                            move |i| {
-                                reveal();
-                                s.prefs.update(|p| p.style.translation_only = i == 1)
-                            },
-                        )
-                        .w(px(130.)),
+                v.child(row_hint(
+                    "显示方式",
+                    "双语：同时显示原文和译文；仅译文：只显示翻译结果。",
+                    segments(
+                        &["双语", "仅译文"],
+                        move || s.prefs.with(|p| usize::from(p.style.translation_only)),
+                        move |i| {
+                            reveal();
+                            s.prefs.update(|p| p.style.translation_only = i == 1)
+                        },
                     )
-                    .tooltip(tip("双语：同时显示原文和译文；仅译文：只显示翻译结果。")),
-                )
+                    .w(px(130.)),
+                ))
                 .child(when(
                     move || !s.prefs.with(|p| p.style.translation_only),
                     move || {
@@ -1451,10 +1472,20 @@ pub fn dropzone(s: Studio, page: Page, edit: bool) -> View {
         }
     };
     view()
-        .on_file_drag_enter(move |_: &FileDragEvent| hover.set(true))
+        .on_file_drag_enter(move |e: &FileDragEvent| {
+            if crate::workspace::has_sayit_uri(&e.uris) {
+                return;
+            }
+            hover.set(true);
+        })
         .on_file_drag_leave(move || hover.set(false))
         .on_file_drop(move |e: &FileDropEvent| {
             hover.set(false);
+            let sayit_paths = crate::workspace::collect_sayit_paths(&e.uris);
+            if !sayit_paths.is_empty() {
+                crate::workspace::enqueue_sayit_drop(s, sayit_paths);
+                return;
+            }
             if page == Page::Models && s.busy.get_untracked().is_some() {
                 return;
             }
@@ -1654,20 +1685,30 @@ fn trigger(s: Studio, pro: bool) -> View {
     });
     view()
         .child(crate::shortcuts::rows(s))
-        .child(row("自动识别意图",view()
-            .flex_row()
-            .items_center()
-            .gap(px(8.))
-            .child(when(
-                move||usable.get() && s.prefs.with(|p|p.auto_intent),
-                move||button(if pro {"配置"} else {"触发范围"},false,move||s.modal.set(Some(crate::intent_panel::DIALOG)))
-            ))
-            .child(switch(
-                "自动识别意图",
-                move || usable.get() && s.prefs.with(|p| p.auto_intent),
-                move || s.prefs.update(|p| p.auto_intent = !p.auto_intent),
-            ).disabled(move || !usable.get())),
-        ).tooltip(tip("开启后，语音输入快捷键会按你说的话自动触发允许的助手能力（默认不包含智能助手，避免误触发）。关闭时只做听写。")))
+        .child(row_hint(
+            "自动识别意图",
+            "开启后，语音输入快捷键会按你说的话自动触发允许的助手能力（默认不包含智能助手，避免误触发）。关闭时只做听写。",
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(when(
+                    move || usable.get() && s.prefs.with(|p| p.auto_intent),
+                    move || {
+                        button(if pro { "配置" } else { "触发范围" }, false, move || {
+                            s.modal.set(Some(crate::intent_panel::DIALOG))
+                        })
+                    },
+                ))
+                .child(
+                    switch(
+                        "自动识别意图",
+                        move || usable.get() && s.prefs.with(|p| p.auto_intent),
+                        move || s.prefs.update(|p| p.auto_intent = !p.auto_intent),
+                    )
+                    .disabled(move || !usable.get()),
+                ),
+        ))
         .child(dynamic(move || {
             if !usable.get() {
                 let template = polish.get()
@@ -1706,16 +1747,16 @@ fn auto_enter(s: Studio, pro: bool) -> View {
     } else {
         "说完自动回车"
     };
-    view().child(row(
+    view().child(row_hint(
         name,
+        "悬浮球或鼠标手势听写后，在可核验的空输入框中自动按回车，可能直接发送消息。",
         switch(
             name,
             move || s.prefs.with(|p| p.orb.auto_enter),
             move || s.prefs.update(|p| p.orb.auto_enter = !p.orb.auto_enter),
         )
         .disabled(move || s.output.get().is_some()),
-    )
-    .tooltip(tip("悬浮球或鼠标手势听写后，在可核验的空输入框中自动按回车，可能直接发送消息。"))).child(when(move || s.prefs.with(|p| p.orb.auto_enter), move || line("悬浮球和手势听写后会自动回车，可能直接发送消息。", 12., theme().muted)))
+    )).child(when(move || s.prefs.with(|p| p.orb.auto_enter), move || line("悬浮球和手势听写后会自动回车，可能直接发送消息。", 12., theme().muted)))
 }
 fn orb_options(s: Studio, pro: bool) -> View {
     let defaults = crate::application::OrbAppearance::default();
@@ -1780,9 +1821,12 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                 v.child(dropdown(s, Picker::Asr(Recognition::Dictation)))
             })
             .child(dropdown(s, Picker::Microphone))
-            .child(
-                pref(s, "识别时静音电脑", |p| &mut p.mute_system_audio).tooltip(tip("听写录音期间临时静音电脑，停止或取消后恢复。原本已静音时保持静音。")),
-            )
+            .child(pref_hint(
+                s,
+                "识别时静音电脑",
+                "听写录音期间临时静音电脑，停止或取消后恢复。原本已静音时保持静音。",
+                |p| &mut p.mute_system_audio,
+            ))
             .when(pro, |v| {
                 v.child(dropdown(s, Picker::Asr(Recognition::Dictation)))
                     .child(dynamic(move || {
@@ -1817,15 +1861,15 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                                 }),
                             );
                         }
-                        toggle(
+                        toggle_hint(
                             "自动加标点",
+                            "听写结束后自动补标点。开启智能润色时由大模型处理。",
                             move || s.prefs.with(|p| !p.disable_punctuation),
                             move || {
                                 s.prefs
                                     .update(|p| p.disable_punctuation = !p.disable_punctuation)
                             },
                         )
-                        .tooltip(tip("听写结束后自动补标点。开启智能润色时由大模型处理。"))
                     }))
                     .child(when(
                         move || {
@@ -1853,35 +1897,40 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                     ))
             })
             .when(pro, |v| {
-                v.child(group("输出").pt(px(34.)).pb(px(10.))).child(
-                    row(
+                v.child(group("输出").pt(px(34.)).pb(px(10.)))
+                    .child(row_hint(
                         "输入方式",
+                        "剪贴板粘贴适合长中文；个别软件不支持粘贴时改用逐字输入。",
                         segments(
                             &["粘贴", "逐字输入"],
                             move || s.prefs.with(|p| usize::from(!p.paste)),
                             move |i| s.prefs.update(|p| p.paste = i == 0),
                         )
                         .w(px(142.)),
-                    )
-                    .tooltip(tip("剪贴板粘贴适合长中文；个别软件不支持粘贴时改用逐字输入。")),
-                )
-                .child(row(
-                    "预览位置",
-                    segments(
-                        &["屏幕底部", "鼠标附近"],
-                        move || s.prefs.with(|p| usize::from(p.indicator_cursor)),
-                        move |i| s.prefs.update(|p| p.indicator_cursor = i == 1),
-                    ).w(px(160.)),
-                ).tooltip(tip("唤起语音输入时，预览框停留在当前显示器底部居中，还是出现在鼠标指针附近。")))
-                .child(toggle(
-                    "显示音轨波形",
-                    move || s.prefs.with(|p| !p.indicator_hide_waveform),
-                    move || s.prefs.update(|p| p.indicator_hide_waveform = !p.indicator_hide_waveform),
-                ).tooltip(tip(crate::i18n::tr3(
-                    "关闭后隐藏录音波形与处理中扫描胶囊，仅显示实时文字预览。",
-                    "關閉後隱藏錄音波形與處理中掃描膠囊，僅顯示即時文字預覽。",
-                    "Hide the recording waveform and processing animation. Live text stays visible.",
-                ))))
+                    ))
+                    .child(row_hint(
+                        "预览位置",
+                        "唤起语音输入时，预览框停留在当前显示器底部居中，还是出现在鼠标指针附近。",
+                        segments(
+                            &["屏幕底部", "鼠标附近"],
+                            move || s.prefs.with(|p| usize::from(p.indicator_cursor)),
+                            move |i| s.prefs.update(|p| p.indicator_cursor = i == 1),
+                        )
+                        .w(px(160.)),
+                    ))
+                    .child(toggle_hint(
+                        "显示音轨波形",
+                        crate::i18n::tr3(
+                            "关闭后隐藏录音波形与处理中扫描胶囊，仅显示实时文字预览。",
+                            "關閉後隱藏錄音波形與處理中掃描膠囊，僅顯示即時文字預覽。",
+                            "Hide the recording waveform and processing animation. Live text stays visible.",
+                        ),
+                        move || s.prefs.with(|p| !p.indicator_hide_waveform),
+                        move || {
+                            s.prefs
+                                .update(|p| p.indicator_hide_waveform = !p.indicator_hide_waveform)
+                        },
+                    ))
             }),
         (Page::Dictation, 1) => ai(s, pro),
         (Page::Dictation, 3) => crate::rule_panel::panel(s,true),
@@ -1904,9 +1953,12 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             })
             .child(dropdown(s, Picker::Asr(Recognition::File)))
             .when(page == Page::Transcript && !pro, |v| {
-                v.child(
-                    pref(s, "区分说话人", |p| &mut p.diarization_enabled).tooltip(tip("自动识别并区分不同发言人，方便会议与电话录音按对话阅读与批量改名。")),
-                )
+                v.child(pref_hint(
+                    s,
+                    "区分说话人",
+                    "自动识别并区分不同发言人，方便会议与电话录音按对话阅读与批量改名。",
+                    |p| &mut p.diarization_enabled,
+                ))
             })
             .when(page == Page::Captions, |v| {
                 v.when(pro, |v| v.child(dropdown(s, Picker::Usage(Task::Optimize))))
@@ -2170,29 +2222,31 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             };
             let diarization_off = move || s.prefs.with(|p| !p.diarization_enabled);
             body.child(dropdown(s, Picker::Asr(Recognition::File)))
-                .child(
-                    row(
-                        "语种提示",
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .justify_end()
-                            .items_center()
-                            .gap(px(14.))
-                            .child(lang_check("", "自动"))
-                            .child(lang_check("zh", "中文"))
-                            .child(lang_check("en", "英文"))
-                            .child(lang_check("ja", "日语")),
-                    )
-                    .tooltip(tip("指定录音中的主要语言可提升识别准确度；多语混说或不确定时保持「自动」即可。")),
-                )
+                .child(row_hint(
+                    "语种提示",
+                    "指定录音中的主要语言可提升识别准确度；多语混说或不确定时保持「自动」即可。",
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .justify_end()
+                        .items_center()
+                        .gap(px(14.))
+                        .child(lang_check("", "自动"))
+                        .child(lang_check("zh", "中文"))
+                        .child(lang_check("en", "英文"))
+                        .child(lang_check("ja", "日语")),
+                ))
                 .child(group("说话人"))
+                .child(pref_hint(
+                    s,
+                    "说话人分离",
+                    "自动区分不同发言人并在转写结果中按说话人分段标注，适合会议与访谈录音。",
+                    |p| &mut p.diarization_enabled,
+                ))
                 .child(
-                    pref(s, "说话人分离", |p| &mut p.diarization_enabled).tooltip(tip("自动区分不同发言人并在转写结果中按说话人分段标注，适合会议与访谈录音。")),
-                )
-                .child(
-                    row(
+                    row_hint(
                         "说话人数",
+                        "留空自动判断；开启说话人分离后可填 2 到 100。",
                         editor(
                             "说话人数",
                             "自动",
@@ -2207,56 +2261,58 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                         .on_blur(commit_speakers)
                         .on_submit(move |_: &str| commit_speakers()),
                     )
-                    .opacity(move || if diarization_off() { 0.45_f32 } else { 1. })
-                    .tooltip(tip("留空自动判断；开启说话人分离后可填 2 到 100。")),
+                    .opacity(move || if diarization_off() { 0.45_f32 } else { 1. }),
                 )
         }
         (Page::Transcript, _) => body
             .when(!pro, |v| {
                 v.child(group("实时会议录音").pt(px(2.)))
-                    .child(
-                        row("录制方式", line(MEETING_AUDIO, 12., t.muted)).tooltip(tip(MEETING_HINT)),
-                    )
+                    .child(row_hint(
+                        "录制方式",
+                        MEETING_HINT,
+                        line(MEETING_AUDIO, 12., t.muted),
+                    ))
                     .child(dropdown(s, Picker::Asr(Recognition::File)))
-                    .child(
-                        pref(s, "录后区分说话人", |p| &mut p.diarization_enabled).tooltip(tip("停止录制后自动以文件模式转写并区分发言人。")),
-                    )
+                    .child(pref_hint(
+                        s,
+                        "录后区分说话人",
+                        "停止录制后自动以文件模式转写并区分发言人。",
+                        |p| &mut p.diarization_enabled,
+                    ))
             })
             .when(pro, |v| {
-                v.child(
-                    row(
-                        "录制会议",
-                        dynamic(move || match s.meeting_state.get() {
-                            Some(Activity::Mic) => view()
-                                .flex_row()
-                                .gap(px(10.))
-                                .items_center()
-                                .child(
-                                    text(move || {
-                                        crate::application::short_clock(s.meeting_elapsed.get())
-                                    })
-                                    .text_size(px(13.))
-                                    .text_color(rgb(t.muted)),
-                                )
-                                .child(stop_button("停止录制", 28., move || s.stop_meeting())),
-                            Some(Activity::Preparing | Activity::Saving) => {
-                                view().child(line(s.meeting_status.get(), 12., t.muted))
-                            }
-                            _ => {
-                                let audio_busy = s.lab.recording.get()
-                                    || s.busy.get().is_some_and(|(_, act)| {
-                                        matches!(act, Activity::Mic | Activity::Preparing)
-                                    });
-                                button("开始录制", true, move || {
-                                    s.start(Page::Transcript, Source::Live)
+                v.child(row_hint(
+                    "录制会议",
+                    MEETING_HINT,
+                    dynamic(move || match s.meeting_state.get() {
+                        Some(Activity::Mic) => view()
+                            .flex_row()
+                            .gap(px(10.))
+                            .items_center()
+                            .child(
+                                text(move || {
+                                    crate::application::short_clock(s.meeting_elapsed.get())
                                 })
-                                .h(px(28.))
-                                .disabled(audio_busy)
-                            }
-                        }),
-                    )
-                    .tooltip(tip(MEETING_HINT)),
-                )
+                                .text_size(px(13.))
+                                .text_color(rgb(t.muted)),
+                            )
+                            .child(stop_button("停止录制", 28., move || s.stop_meeting())),
+                        Some(Activity::Preparing | Activity::Saving) => {
+                            view().child(line(s.meeting_status.get(), 12., t.muted))
+                        }
+                        _ => {
+                            let audio_busy = s.lab.recording.get()
+                                || s.busy.get().is_some_and(|(_, act)| {
+                                    matches!(act, Activity::Mic | Activity::Preparing)
+                                });
+                            button("开始录制", true, move || {
+                                s.start(Page::Transcript, Source::Live)
+                            })
+                            .h(px(28.))
+                            .disabled(audio_busy)
+                        }
+                    }),
+                ))
                 .child(row(
                     "区分说话人",
                     action("区分说话人", move || s.tab.set(2))
@@ -2473,16 +2529,20 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             )
             .child(mode_switch(s))
             .child(dropdown(s, Picker::UiLocale))
-            .child(select(
-                s,
+            .child(row_hint(
                 if pro { "整体色调" } else { "外观色调" },
-                if pro {
-                    &["跟随系统", "亮色调", "暗色调"]
-                } else {
-                    &["跟随系统", "浅色", "深色"]
-                },
-                |p| &mut p.theme,
-            ).tooltip(tip("跟随系统自动切换，或固定使用浅色/深色界面。")))
+                "跟随系统自动切换，或固定使用浅色/深色界面。",
+                select_control(
+                    s,
+                    if pro { "整体色调" } else { "外观色调" },
+                    if pro {
+                        &["跟随系统", "亮色调", "暗色调"]
+                    } else {
+                        &["跟随系统", "浅色", "深色"]
+                    },
+                    |p| &mut p.theme,
+                ),
+            ))
             .when(!pro, |v| {
                 v.child(row(
                     "主题色",
@@ -2525,33 +2585,29 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                 ))
             })
             .when(pro, |v| {
-                v.child(
-                    row(
-                        "强调色",
-                        color_picker(s, "强调色", ColorSetting::Accent, false),
+                v.child(row_hint(
+                    "强调色",
+                    "按钮、选中项、焦点与滑块颜色",
+                    color_picker(s, "强调色", ColorSetting::Accent, false),
+                ))
+                .child(row_hint(
+                    "背景色",
+                    "使用柔和背景，或自选背景颜色。",
+                    segments(
+                        &["柔和背景", "自定义"],
+                        move || s.prefs.with(|p| (!p.colors.soft) as usize),
+                        move |i| s.prefs.update(|p| p.colors.soft = i == 0),
                     )
-                    .tooltip(tip("按钮、选中项、焦点与滑块颜色")),
-                )
-                .child(
-                    row(
-                        "背景色",
-                        segments(
-                            &["柔和背景", "自定义"],
-                            move || s.prefs.with(|p| (!p.colors.soft) as usize),
-                            move |i| s.prefs.update(|p| p.colors.soft = i == 0),
-                        )
-                        .w(px(152.)),
-                    )
-                    .tooltip(tip("使用柔和背景，或自选背景颜色。")),
-                )
+                    .w(px(152.)),
+                ))
                 .child(when(
                     move || !s.prefs.with(|p| p.colors.soft),
                     move || {
-                        row(
+                        row_hint(
                             "背景基色",
+                            "用于主窗口、侧栏与悬浮窗口的基础背景",
                             color_picker(s, "背景基色", ColorSetting::Background, false),
                         )
-                        .tooltip(tip("用于主窗口、侧栏与悬浮窗口的基础背景"))
                     },
                 ))
                 .child(
@@ -2630,18 +2686,16 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
 
 pub fn mode_switch(s: Studio) -> View {
     view()
-        .child(
-            row(
-                "界面模式",
-                fitted_segments(
-                    &["简易模式", "专业模式"],
-                    move || s.prefs.with(|p| p.pro as usize),
-                    move |i| s.prefs.update(|p| p.pro = i == 1),
-                )
-                .max_w(relative(0.74)),
+        .child(row_hint(
+            "界面模式",
+            "简易模式聚焦常用听写、字幕与转写，专业模式展示全部高级能力。",
+            fitted_segments(
+                &["简易模式", "专业模式"],
+                move || s.prefs.with(|p| p.pro as usize),
+                move |i| s.prefs.update(|p| p.pro = i == 1),
             )
-            .tooltip(tip("简易模式聚焦常用听写、字幕与转写，专业模式展示全部高级能力。")),
-        )
+            .max_w(relative(0.74)),
+        ))
         .child(when(
             move || s.prefs.with(|p| p.pro) && s.layout.get() != Layout::Pro,
             move || line("加宽至 800 后恢复专业模式", 12., theme().muted),
@@ -3269,6 +3323,22 @@ pub(crate) fn orb_slider(
         .child(view().flex_row().items_center().h(px(20.)).child(track))
 }
 
+fn slider_accessibility_value(
+    now: i32,
+    (min, max): (i32, i32),
+    units: i32,
+    format: fn(i32) -> String,
+) -> nsh_core::AccessibilityValue {
+    let scale = units.max(1) as f32;
+    let clamped = now.clamp(min, max);
+    nsh_core::AccessibilityValue {
+        min: Some(min as f32 / scale),
+        max: Some(max as f32 / scale),
+        now: Some(clamped as f32 / scale),
+        text: Some(crate::i18n::t(&format(clamped)).into_owned().into()),
+    }
+}
+
 fn slider_parts(
     name: &'static str,
     (min, max, step): (i32, i32, i32),
@@ -3319,6 +3389,32 @@ fn slider_parts(
         .on_mouse_leave(move |_: &MouseEvent| hover.set(false))
         .justify_center()
         .focusable(true)
+        .accessible(true)
+        .role(AccessibilityRole::Adjustable)
+        .accessibility_orientation(Some(nsh_core::geometry::Axis::Horizontal))
+        .accessibility_value(move || {
+            Some(slider_accessibility_value(
+                current.get(),
+                (min, max),
+                units,
+                format,
+            ))
+        })
+        .accessibility_actions(vec![
+            nsh_core::AccessibilityActionDef {
+                name: "increment".into(),
+                label: None,
+            },
+            nsh_core::AccessibilityActionDef {
+                name: "decrement".into(),
+                label: None,
+            },
+        ])
+        .on_accessibility_action(move |action: &str| match action {
+            "increment" => set(current.get_untracked() + step),
+            "decrement" => set(current.get_untracked() - step),
+            _ => {}
+        })
         .label(crate::i18n::t(name).into_owned())
         .cursor_pointer()
         .pointer_events(nsh_core::PointerEvents::BoxOnly)
@@ -3808,4 +3904,30 @@ fn color_picker(s: Studio, name: &'static str, key: ColorSetting, small: bool) -
                 .child(slide(panel, -4., true, 150.))
                 .into_element()
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::slider_accessibility_value;
+
+    #[test]
+    fn slider_accessibility_value_scales_units_and_clamps_range() {
+        let pct = slider_accessibility_value(85, (40, 100), 1, |n| format!("{n}%"));
+        assert_eq!(pct.min, Some(40.0));
+        assert_eq!(pct.max, Some(100.0));
+        assert_eq!(pct.now, Some(85.0));
+        assert_eq!(pct.text.as_deref(), Some("85%"));
+
+        let font = slider_accessibility_value(26, (15, 60), 10, |v| {
+            format!("{:.1}%", v as f32 / 10.)
+        });
+        assert_eq!(font.min, Some(1.5));
+        assert_eq!(font.max, Some(6.0));
+        assert_eq!(font.now, Some(2.6));
+        assert_eq!(font.text.as_deref(), Some("2.6%"));
+
+        let clamped = slider_accessibility_value(120, (40, 100), 1, |n| format!("{n}%"));
+        assert_eq!(clamped.now, Some(100.0));
+        assert_eq!(clamped.text.as_deref(), Some("100%"));
+    }
 }

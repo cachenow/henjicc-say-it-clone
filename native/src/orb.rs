@@ -126,6 +126,7 @@ struct Controller {
     armed: Option<ArmedGesture>,
     armed_epoch: u64,
     pending_submit: Option<(u64, Target)>,
+    last_error: Option<String>,
     feedback_epoch: u64,
     dragging: bool,
     wave_peaks: [f32; 5],
@@ -309,6 +310,7 @@ fn settle_to_rest(s: Studio) {
         ctrl.session_target = None;
         ctrl.armed = None;
         ctrl.pending_submit = None;
+        ctrl.last_error = None;
         if want_permanent {
             ctrl.permanent_visible = true;
             ctrl.transient_visible = false;
@@ -397,6 +399,7 @@ pub(crate) fn begin_session(s: Studio, target: Option<Target>) {
         ctrl.armed_epoch = ctrl.armed_epoch.wrapping_add(1);
         ctrl.armed = None;
         ctrl.pending_submit = None;
+        ctrl.last_error = None;
         let from_gesture = ctrl.transient_visible && !ctrl.busy_only;
         ctrl.busy_only = false;
         // 手势唤出的悬浮球即便常驻球已开启也保持 session_transient = true，支持右键关闭回车提示与原地重武装。
@@ -469,6 +472,7 @@ pub(crate) fn finish_session(
             return (false, false, None, 0);
         }
         ctrl.session_active = false;
+        ctrl.last_error = None;
         ctrl.feedback_epoch = ctrl.feedback_epoch.wrapping_add(1);
         (
             true,
@@ -498,6 +502,9 @@ pub(crate) fn finish_session(
                 });
             }
             if auto_enter_failed {
+                CTRL.with(|cell| {
+                    cell.borrow_mut().last_error = Some("文本已注入，但自动发送回车失败".into());
+                });
                 set_orb_phase(OrbPhase::Error, transient, false, true);
                 schedule_settle(s, epoch, ORB_ERROR_HIDE_MS);
             } else if auto_enter {
@@ -524,11 +531,21 @@ pub(crate) fn finish_session(
             set_orb_phase(OrbPhase::Success, transient, false, true);
             schedule_settle(s, epoch, ORB_EMPTY_FEEDBACK_MS);
         }
-        Err(_) => {
+        Err(err) => {
+            CTRL.with(|cell| {
+                cell.borrow_mut().last_error = Some(err.clone());
+            });
             set_orb_phase(OrbPhase::Error, transient, false, true);
             schedule_settle(s, epoch, ORB_ERROR_HIDE_MS);
         }
     }
+}
+
+fn resolve_orb_error_detail(stored: Option<String>) -> String {
+    stored
+        .map(|m| m.trim().to_owned())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| "语音处理失败，请查看设置或历史记录".into())
 }
 
 pub(crate) fn finish_raw_fallback(
@@ -536,6 +553,7 @@ pub(crate) fn finish_raw_fallback(
     expected_epoch: u64,
     phase: OrbPhase,
     delay_ms: u64,
+    error_detail: Option<String>,
 ) {
     let (was_active, transient, epoch) = CTRL.with(|cell| {
         let mut ctrl = cell.borrow_mut();
@@ -544,6 +562,11 @@ pub(crate) fn finish_raw_fallback(
         }
         ctrl.session_active = false;
         ctrl.session_target = None;
+        ctrl.last_error = if phase == OrbPhase::Error {
+            error_detail
+        } else {
+            None
+        };
         ctrl.feedback_epoch = ctrl.feedback_epoch.wrapping_add(1);
         (true, ctrl.session_transient, ctrl.feedback_epoch)
     });
@@ -562,6 +585,7 @@ pub(crate) fn finish_idle_stopped(s: Studio) {
         }
         ctrl.session_active = false;
         ctrl.session_target = None;
+        ctrl.last_error = None;
         ctrl.feedback_epoch = ctrl.feedback_epoch.wrapping_add(1);
         (true, ctrl.session_transient, ctrl.feedback_epoch)
     });
@@ -956,7 +980,10 @@ fn handle_action(s: Studio, action: OrbAction) {
                             schedule_settle(s, epoch, ORB_SUBMITTED_FEEDBACK_MS);
                         }
                     }
-                    Err(_) => {
+                    Err(err) => {
+                        CTRL.with(|cell| {
+                            cell.borrow_mut().last_error = Some(format!("发送回车失败：{err}"));
+                        });
                         set_orb_phase(OrbPhase::Error, transient, false, true);
                         schedule_settle(s, epoch, ORB_ERROR_HIDE_MS);
                     }
@@ -964,11 +991,25 @@ fn handle_action(s: Studio, action: OrbAction) {
             });
         }
         OrbAction::Click(OrbClickAction::ShowError) => {
-            CTRL.with(|cell| {
+            let err = CTRL.with(|cell| {
                 let mut ctrl = cell.borrow_mut();
                 ctrl.feedback_epoch = ctrl.feedback_epoch.wrapping_add(1);
+                ctrl.last_error.take()
             });
             settle_to_rest(s);
+            let detail = resolve_orb_error_detail(err);
+            // 若主窗已为同一错误挂载恢复按钮（如查看历史/复制原文），保留操作并刷新报错持久条。
+            let has_matching_action = s
+                .toast_action
+                .with(|a| a.as_ref().is_some_and(|(m, _, _)| m == &detail));
+            if has_matching_action {
+                s.toast_tone
+                    .set(Some((detail.clone(), crate::state::ToastTone::Err)));
+                s.message.set(detail);
+                s.message_seq.update(|n| *n = n.wrapping_add(1));
+            } else {
+                s.show_error(detail);
+            }
             crate::studio_window(s);
         }
         OrbAction::Context(OrbContextAction::Cancel) => {
@@ -987,6 +1028,7 @@ fn handle_action(s: Studio, action: OrbAction) {
                 let mut ctrl = cell.borrow_mut();
                 ctrl.feedback_epoch = ctrl.feedback_epoch.wrapping_add(1);
                 ctrl.pending_submit = None;
+                ctrl.last_error = None;
             });
             settle_to_rest(s);
         }
@@ -1018,6 +1060,7 @@ pub(crate) fn shutdown() {
         ctrl.session_active = false;
         ctrl.armed = None;
         ctrl.pending_submit = None;
+        ctrl.last_error = None;
         ctrl.permanent_visible = false;
         ctrl.transient_visible = false;
     });
@@ -1194,5 +1237,21 @@ mod tests {
         assert!(!position_is_on_a_monitor(-49, 100, 64, &primary));
         // 断开后的副屏坐标离屏
         assert!(!position_is_on_a_monitor(2500, 300, 64, &primary));
+    }
+
+    #[test]
+    fn resolve_orb_error_detail_preserves_message_and_falls_back_when_empty() {
+        assert_eq!(
+            resolve_orb_error_detail(Some("  网络超时，请检查代理  ".into())),
+            "网络超时，请检查代理"
+        );
+        assert_eq!(
+            resolve_orb_error_detail(Some("   ".into())),
+            "语音处理失败，请查看设置或历史记录"
+        );
+        assert_eq!(
+            resolve_orb_error_detail(None),
+            "语音处理失败，请查看设置或历史记录"
+        );
     }
 }

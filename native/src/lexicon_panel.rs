@@ -237,6 +237,28 @@ fn sync_providers_for(p: &crate::application::Preferences) -> Vec<SyncProvider> 
             ext: None,
         });
     }
+    for cp in &p.custom_providers {
+        if cp.is_acp()
+            || !matches!(cp.adapter(), "bailian" | "sdk:bailian")
+            || cp.id == "bailian"
+            || !p.asr_keys.contains(&cp.id)
+        {
+            continue;
+        }
+        if out.iter().any(|item| item.id == cp.id) {
+            continue;
+        }
+        let name = if !cp.display_name.trim().is_empty() {
+            cp.display_name.clone()
+        } else {
+            cp.id.clone()
+        };
+        out.push(SyncProvider {
+            id: cp.id.clone(),
+            display_name: name,
+            ext: None,
+        });
+    }
     for ext in &p.extensions {
         if !ext.supports_customization || !ext.all_keys_saved(&p.asr_keys) {
             continue;
@@ -355,12 +377,17 @@ fn push_now(s: Studio) {
                         &cancel,
                     )
                 } else {
+                    let target_existing = if target.id == "bailian" {
+                        existing_ids.clone()
+                    } else {
+                        Default::default()
+                    };
                     crate::engine::cloud::customization_sync(
                         dir.clone(),
-                        "bailian",
+                        &target.id,
                         CustomizationOp::Push {
                             hotwords: hotwords.clone(),
-                            existing_ids: existing_ids.clone(),
+                            existing_ids: target_existing,
                         },
                         &cancel,
                     )
@@ -405,7 +432,7 @@ fn push_now(s: Studio) {
         for (target, res) in outcomes {
             match res {
                 Ok(r) => {
-                    if target.ext.is_none() && decision.apply_vocab_ids {
+                    if target.ext.is_none() && target.id == "bailian" && decision.apply_vocab_ids {
                         let filtered =
                             crate::engine::cloud::wire::filter_nsh_beta_vocab_ids(&r.vocabulary_ids);
                         let bound_ws = req_token.workspace_id.clone();
@@ -501,7 +528,7 @@ fn pull_now(s: Studio) {
     };
     let target_id = target.id.clone();
     let target_name = target.display_name.clone();
-    let is_plugin = target.ext.is_some();
+    let is_builtin_bailian = target.ext.is_none() && target.id == "bailian";
     spawn(async move {
         let outcome = nsh_core::element::blocking(move || {
             if let Some(ext) = &target.ext {
@@ -515,7 +542,7 @@ fn pull_now(s: Studio) {
             } else {
                 crate::engine::cloud::customization_sync(
                     dir,
-                    "bailian",
+                    &target.id,
                     CustomizationOp::Pull,
                     &cancel,
                 )
@@ -562,7 +589,7 @@ fn pull_now(s: Studio) {
                     let count = list.len();
                     s.prefs.update(|p| {
                         p.hotwords = list;
-                        if !is_plugin {
+                        if is_builtin_bailian {
                             p.bailian_vocab_ids = filtered.clone();
                             p.bailian_vocab_workspace = bound_ws.clone();
                         }
@@ -578,7 +605,7 @@ fn pull_now(s: Studio) {
                     s.lexicon.message.try_set("已从供应商获取".into());
                     s.message.try_set("获取热词完成".into());
                 } else if decision.apply_vocab_ids {
-                    if !is_plugin {
+                    if is_builtin_bailian {
                         s.prefs.update(|p| {
                             p.bailian_vocab_ids = filtered;
                             p.bailian_vocab_workspace = bound_ws;
@@ -657,11 +684,16 @@ fn clear_now(s: Studio, on_done: impl Fn() + 'static) {
                         &cancel,
                     )
                 } else {
+                    let target_existing = if target.id == "bailian" {
+                        existing_ids.clone()
+                    } else {
+                        Default::default()
+                    };
                     crate::engine::cloud::customization_sync(
                         dir.clone(),
-                        "bailian",
+                        &target.id,
                         CustomizationOp::Clear {
-                            existing_ids: existing_ids.clone(),
+                            existing_ids: target_existing,
                         },
                         &cancel,
                     )
@@ -710,7 +742,7 @@ fn clear_now(s: Studio, on_done: impl Fn() + 'static) {
         for (target, res) in outcomes {
             match res {
                 Ok(r) => {
-                    if target.ext.is_none() && decision.apply_vocab_ids {
+                    if target.ext.is_none() && target.id == "bailian" && decision.apply_vocab_ids {
                         let filtered =
                             crate::engine::cloud::wire::filter_nsh_beta_vocab_ids(&r.vocabulary_ids);
                         let bound_ws = req_token.workspace_id.clone();
@@ -2242,5 +2274,49 @@ mod tests {
             .insert("workspaceId".into(), serde_json::json!("ws-new"));
         assert_eq!(p.bailian_workspace_id(), Some("ws-new"));
         assert!(p.effective_bailian_vocab_ids().is_empty());
+    }
+
+    #[test]
+    fn sync_providers_includes_custom_bailian_instances_with_saved_keys() {
+        use crate::application::CustomProvider;
+
+        let mut p = Preferences {
+            execution: ExecutionMode::Custom,
+            ..Default::default()
+        };
+        p.custom_providers.push(CustomProvider {
+            id: "llm-bailian-work".into(),
+            kind: "llm:bailian".into(),
+            display_name: "百炼企业账号".into(),
+            ..Default::default()
+        });
+        p.custom_providers.push(CustomProvider {
+            id: "llm-bailian-nokey".into(),
+            kind: "llm:bailian".into(),
+            display_name: "百炼未配置".into(),
+            ..Default::default()
+        });
+        p.custom_providers.push(CustomProvider {
+            id: "llm-deepseek-1".into(),
+            kind: "llm:deepseek".into(),
+            display_name: "DeepSeek".into(),
+            ..Default::default()
+        });
+        p.asr_keys.insert("llm-bailian-work".into());
+        p.asr_keys.insert("llm-deepseek-1".into());
+
+        let providers = sync_providers_for(&p);
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].id, "llm-bailian-work");
+        assert_eq!(providers[0].display_name, "百炼企业账号");
+
+        p.asr_keys.insert("bailian".into());
+        let both = sync_providers_for(&p);
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].id, "bailian");
+        assert_eq!(both[1].id, "llm-bailian-work");
+
+        p.execution = ExecutionMode::Local;
+        assert!(sync_providers_for(&p).is_empty());
     }
 }

@@ -1,8 +1,14 @@
 use super::*;
 use crate::application::short_clock;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
 use nsh_core::{
     audio::AudioEvent,
     overlay::{Align, Placement},
+};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::Duration;
 
@@ -155,6 +161,628 @@ impl Playhead {
     }
 }
 
+fn needs_software_playback(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "ogg" | "opus" | "webm" | "mkv" | "caf"
+            )
+        })
+}
+
+struct SoftwareInit {
+    seek_ms: Option<u64>,
+    want_play: bool,
+    muted: bool,
+    rate_idx: usize,
+}
+
+impl Default for SoftwareInit {
+    fn default() -> Self {
+        Self {
+            seek_ms: None,
+            want_play: false,
+            muted: false,
+            rate_idx: 1,
+        }
+    }
+}
+
+struct DecodeCancelGuard(Arc<AtomicBool>);
+
+impl Drop for DecodeCancelGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+struct SoftwareCursor {
+    samples: Arc<[f32]>,
+    sample_rate: u32,
+    frame_pos: f64,
+    playing: bool,
+    muted: bool,
+    rate: f32,
+    ended: bool,
+}
+
+impl SoftwareCursor {
+    fn new(samples: Arc<[f32]>, sample_rate: u32) -> Self {
+        Self {
+            samples,
+            sample_rate: sample_rate.max(1),
+            frame_pos: 0.0,
+            playing: false,
+            muted: false,
+            rate: 1.0,
+            ended: false,
+        }
+    }
+
+    fn duration_ms(&self) -> u64 {
+        (self.samples.len() as u64).saturating_mul(1000) / u64::from(self.sample_rate)
+    }
+
+    fn position_ms(&self) -> u64 {
+        let clamped = self.frame_pos.clamp(0.0, self.samples.len() as f64);
+        ((clamped * 1000.0) / f64::from(self.sample_rate)).round() as u64
+    }
+
+    fn seek_ms(&mut self, ms: u64) {
+        let frame = (ms as f64 * f64::from(self.sample_rate)) / 1000.0;
+        self.frame_pos = frame.clamp(0.0, self.samples.len() as f64);
+        self.ended = false;
+    }
+
+    fn play(&mut self) {
+        if self.samples.is_empty() {
+            self.playing = false;
+            self.ended = true;
+            return;
+        }
+        if self.frame_pos >= self.samples.len() as f64 {
+            self.frame_pos = 0.0;
+        }
+        self.ended = false;
+        self.playing = true;
+    }
+
+    fn pause(&mut self) {
+        self.playing = false;
+    }
+
+    fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+    }
+
+    fn set_rate(&mut self, rate: f32) {
+        self.rate = rate.clamp(0.25, 4.0);
+    }
+
+    /// 按输出设备采样率与当前倍速线性插值填充交错输出缓冲；抵达末尾时返回 `true`。
+    fn render_interleaved<T: SizedSample + FromSample<f32>>(
+        &mut self,
+        output: &mut [T],
+        channels: usize,
+        output_rate: u32,
+    ) -> bool {
+        let ch = channels.max(1);
+        let silence = T::from_sample(0.0_f32);
+        if !self.playing || self.samples.is_empty() {
+            output.fill(silence);
+            return false;
+        }
+        let step =
+            (f64::from(self.sample_rate) / f64::from(output_rate.max(1))) * f64::from(self.rate);
+        let len_f = self.samples.len() as f64;
+        let mut just_ended = false;
+        for frame in output.chunks_mut(ch) {
+            if self.frame_pos >= len_f {
+                self.frame_pos = len_f;
+                self.playing = false;
+                self.ended = true;
+                just_ended = true;
+                for slot in frame.iter_mut() {
+                    *slot = silence;
+                }
+                continue;
+            }
+            let idx = self.frame_pos.floor() as usize;
+            let frac = (self.frame_pos - idx as f64) as f32;
+            let s0 = self.samples[idx];
+            let s1 = self.samples.get(idx + 1).copied().unwrap_or(s0);
+            let sample = if self.muted {
+                silence
+            } else {
+                T::from_sample((s0 + (s1 - s0) * frac).clamp(-1.0, 1.0))
+            };
+            for slot in frame.iter_mut() {
+                *slot = sample;
+            }
+            self.frame_pos += step;
+        }
+        if self.playing && self.frame_pos >= len_f {
+            self.frame_pos = len_f;
+            self.playing = false;
+            self.ended = true;
+            just_ended = true;
+        }
+        just_ended
+    }
+}
+
+enum PlaybackMsg {
+    Play,
+    Pause,
+    Stop,
+}
+
+struct SoftwareOutput {
+    tx: std::sync::mpsc::Sender<PlaybackMsg>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for SoftwareOutput {
+    fn drop(&mut self) {
+        let _ = self.tx.send(PlaybackMsg::Stop);
+        // 播放线程收到 Stop 后立即暂停并释放 cpal::Stream 后退出，不阻塞 UI 线程。
+        drop(self.thread.take());
+    }
+}
+
+fn build_software_stream<T>(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    channels: usize,
+    output_rate: u32,
+    cursor: Arc<Mutex<SoftwareCursor>>,
+    pos_ms: Arc<AtomicU64>,
+    ended: Arc<AtomicBool>,
+) -> Result<Stream, String>
+where
+    T: SizedSample + FromSample<f32>,
+{
+    device
+        .build_output_stream(
+            config,
+            move |output: &mut [T], _| {
+                if let Ok(mut guard) = cursor.lock() {
+                    let finished = guard.render_interleaved(output, channels, output_rate);
+                    pos_ms.store(guard.position_ms(), Ordering::Release);
+                    if finished {
+                        ended.store(true, Ordering::Release);
+                    }
+                } else {
+                    output.fill(T::from_sample(0.0_f32));
+                }
+            },
+            |err| eprintln!("[transcript-playback] output stream error: {err}"),
+            None,
+        )
+        .map_err(|err| format!("创建软件播放音频流失败：{err}"))
+}
+
+fn open_cpal_stream(
+    cursor: Arc<Mutex<SoftwareCursor>>,
+    pos_ms: Arc<AtomicU64>,
+    ended: Arc<AtomicBool>,
+) -> Result<Stream, String> {
+    let host = cpal::default_host();
+    let device = host
+        .default_output_device()
+        .ok_or_else(|| "当前系统没有可用的默认播放设备".to_string())?;
+    let supported = device
+        .default_output_config()
+        .map_err(|e| format!("读取播放设备音频配置失败：{e}"))?;
+    let sample_format = supported.sample_format();
+    let config: StreamConfig = supported.into();
+    let output_rate = config.sample_rate.0.max(1);
+    let channels = usize::from(config.channels.max(1));
+    match sample_format {
+        SampleFormat::F32 => build_software_stream::<f32>(
+            &device,
+            &config,
+            channels,
+            output_rate,
+            cursor,
+            pos_ms,
+            ended,
+        ),
+        SampleFormat::I16 => build_software_stream::<i16>(
+            &device,
+            &config,
+            channels,
+            output_rate,
+            cursor,
+            pos_ms,
+            ended,
+        ),
+        SampleFormat::U16 => build_software_stream::<u16>(
+            &device,
+            &config,
+            channels,
+            output_rate,
+            cursor,
+            pos_ms,
+            ended,
+        ),
+        SampleFormat::I32 => build_software_stream::<i32>(
+            &device,
+            &config,
+            channels,
+            output_rate,
+            cursor,
+            pos_ms,
+            ended,
+        ),
+        other => Err(format!("播放设备使用暂不支持的采样格式：{other:?}")),
+    }
+}
+
+fn spawn_software_output(
+    cursor: Arc<Mutex<SoftwareCursor>>,
+    pos_ms: Arc<AtomicU64>,
+    ended: Arc<AtomicBool>,
+) -> Result<SoftwareOutput, String> {
+    let (tx, rx) = std::sync::mpsc::channel::<PlaybackMsg>();
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    let handle = std::thread::Builder::new()
+        .name("sayit-transcript-playback".into())
+        .spawn(move || {
+            let stream = match open_cpal_stream(cursor, pos_ms, ended) {
+                Ok(stream) => {
+                    let _ = ready_tx.send(Ok(()));
+                    stream
+                }
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+            };
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    PlaybackMsg::Play => {
+                        let _ = stream.play();
+                    }
+                    PlaybackMsg::Pause => {
+                        let _ = stream.pause();
+                    }
+                    PlaybackMsg::Stop => break,
+                }
+            }
+            let _ = stream.pause();
+            drop(stream);
+        })
+        .map_err(|e| format!("无法启动软件音频播放线程：{e}"))?;
+    match ready_rx.recv() {
+        Ok(Ok(())) => Ok(SoftwareOutput {
+            tx,
+            thread: Some(handle),
+        }),
+        Ok(Err(err)) => {
+            let _ = handle.join();
+            Err(err)
+        }
+        Err(_) => {
+            let _ = handle.join();
+            Err("软件音频播放线程初始化失败".into())
+        }
+    }
+}
+
+async fn run_native_transport(
+    src: &str,
+    ctl: Transport,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
+) -> Option<SoftwareInit> {
+    let mut player = audio_player(src, Default::default());
+    player.preload();
+    let mut pending = None;
+    let mut loaded = false;
+    let mut want_play = false;
+    let mut clock = Playhead::default();
+    let mut frame = std::time::Instant::now();
+    let mut buffering = false;
+    loop {
+        tokio::select! {
+            now = async { nsh_core::element::next_frame().await }, if ctl.playing.get_untracked() && !buffering => {
+                let step = now.saturating_duration_since(frame).as_secs_f64()
+                    * 1000.
+                    * f64::from(RATES[ctl.rate.get_untracked()]);
+                frame = now;
+                let ms = clock.advance(step);
+                let limit = ctl.duration.get_untracked();
+                ctl.position.set(if limit == 0 { ms } else { ms.min(limit) });
+            },
+            command = rx.recv() => match command {
+                None => return None,
+                Some(Command::Toggle) => {
+                    if ctl.playing.get_untracked() {
+                        want_play = false;
+                        player.pause();
+                    } else {
+                        want_play = true;
+                        if ctl.position.get_untracked() >= ctl.duration.get_untracked() {
+                            player.seek(Duration::ZERO);
+                            clock.reset(0);
+                            ctl.position.set(0);
+                        }
+                        player.play();
+                    }
+                },
+                Some(Command::Seek(ms, play)) => {
+                    if loaded {
+                        player.seek(Duration::from_millis(ms));
+                    } else {
+                        pending = Some(ms);
+                    }
+                    clock.reset(ms);
+                    frame = std::time::Instant::now();
+                    ctl.position.set(ms);
+                    if play {
+                        want_play = true;
+                        player.play();
+                    }
+                },
+                Some(Command::Mute) => {
+                    let mut options = player.settings();
+                    let muted = !ctl.muted.get_untracked();
+                    options.volume = if muted { 0. } else { 1. };
+                    player.set_settings(options);
+                    ctl.muted.set(muted);
+                },
+                Some(Command::Rate) => {
+                    let mut options = player.settings();
+                    let i = (ctl.rate.get_untracked() + 1) % RATES.len();
+                    options.rate = RATES[i];
+                    player.set_settings(options);
+                    ctl.rate.set(i);
+                }
+            },
+            event = player.next() => match event {
+                None => return None,
+                Some(AudioEvent::Playing) => {
+                    want_play = true;
+                    frame = std::time::Instant::now();
+                    ctl.playing.set(true);
+                },
+                Some(AudioEvent::Buffer { buffering: waiting }) => {
+                    buffering = waiting;
+                    frame = std::time::Instant::now();
+                },
+                Some(AudioEvent::Paused) => {
+                    want_play = false;
+                    ctl.playing.set(false);
+                },
+                Some(AudioEvent::Ended) => {
+                    want_play = false;
+                    ctl.playing.set(false);
+                    ctl.position.set(ctl.duration.get_untracked());
+                },
+                Some(AudioEvent::Load { duration }) => {
+                    loaded = true;
+                    if let Some(d) = duration {
+                        ctl.duration.set(d.as_millis() as u64);
+                    }
+                    if let Some(ms) = pending.take() {
+                        player.seek(Duration::from_millis(ms));
+                    }
+                },
+                Some(AudioEvent::Progress { position, duration }) => {
+                    let ms = position.as_millis() as u64;
+                    if ctl.playing.get_untracked() && !buffering {
+                        clock.audio = ms as f64;
+                    } else {
+                        clock.reset(ms);
+                        ctl.position.set(ms);
+                    }
+                    if let Some(d) = duration {
+                        ctl.duration.set(d.as_millis() as u64);
+                    }
+                },
+                Some(AudioEvent::Failed { .. }) => {
+                    ctl.playing.set(false);
+                    let cur_pos = ctl.position.get_untracked();
+                    return Some(SoftwareInit {
+                        seek_ms: pending.or((cur_pos > 0).then_some(cur_pos)),
+                        want_play,
+                        muted: ctl.muted.get_untracked(),
+                        rate_idx: ctl.rate.get_untracked(),
+                    });
+                },
+                _ => {}
+            }
+        }
+    }
+}
+
+async fn run_software_transport(
+    path: std::path::PathBuf,
+    ctl: Transport,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<Command>,
+    mut init: SoftwareInit,
+) {
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = DecodeCancelGuard(cancel_flag.clone());
+    let (decode_tx, mut decode_rx) = tokio::sync::oneshot::channel();
+    let decode_cancel = cancel_flag.clone();
+    if let Err(err) = std::thread::Builder::new()
+        .name("sayit-decode-playback".into())
+        .spawn(move || {
+            let _ = decode_tx.send(crate::engine::decode_audio_to_pcm(&path, &decode_cancel));
+        })
+    {
+        ctl.playing.set(false);
+        ctl.message.set(format!("无法播放音频：{err}"));
+        return;
+    }
+
+    let decoded = loop {
+        tokio::select! {
+            res = &mut decode_rx => break res,
+            command = rx.recv() => match command {
+                None => return,
+                Some(Command::Toggle) => {
+                    init.want_play = !init.want_play;
+                }
+                Some(Command::Seek(ms, play)) => {
+                    init.seek_ms = Some(ms);
+                    ctl.position.set(ms);
+                    if play {
+                        init.want_play = true;
+                    }
+                }
+                Some(Command::Mute) => {
+                    init.muted = !init.muted;
+                    ctl.muted.set(init.muted);
+                }
+                Some(Command::Rate) => {
+                    init.rate_idx = (init.rate_idx + 1) % RATES.len();
+                    ctl.rate.set(init.rate_idx);
+                }
+            }
+        }
+    };
+
+    let (samples, sample_rate) = match decoded {
+        Ok(Ok((samples, rate))) if !samples.is_empty() => (samples, rate),
+        Ok(Ok(_)) => {
+            ctl.playing.set(false);
+            ctl.message.set("无法播放音频：没有可播放的音频".into());
+            return;
+        }
+        Ok(Err(err)) => {
+            ctl.playing.set(false);
+            ctl.message.set(format!("无法播放音频：{err}"));
+            return;
+        }
+        Err(_) => {
+            ctl.playing.set(false);
+            ctl.message.set("无法播放音频：解码线程异常退出".into());
+            return;
+        }
+    };
+
+    let mut initial_cursor = SoftwareCursor::new(samples.into(), sample_rate);
+    let duration_ms = initial_cursor.duration_ms();
+    initial_cursor.set_muted(init.muted);
+    initial_cursor.set_rate(RATES[init.rate_idx % RATES.len()]);
+    if let Some(ms) = init.seek_ms {
+        initial_cursor.seek_ms(ms.min(duration_ms));
+    }
+    let start_pos = initial_cursor.position_ms();
+    ctl.duration.set(duration_ms);
+    ctl.position.set(start_pos);
+
+    let cursor = Arc::new(Mutex::new(initial_cursor));
+    let pos_ms = Arc::new(AtomicU64::new(start_pos));
+    let ended = Arc::new(AtomicBool::new(false));
+    let mut output: Option<SoftwareOutput> = None;
+
+    async fn start_output(
+        ctl: Transport,
+        duration_ms: u64,
+        cursor: &Arc<Mutex<SoftwareCursor>>,
+        pos_ms: &Arc<AtomicU64>,
+        ended: &Arc<AtomicBool>,
+        output: &mut Option<SoftwareOutput>,
+    ) {
+        if output.is_none() {
+            let c = cursor.clone();
+            let p = pos_ms.clone();
+            let e = ended.clone();
+            let opened = nsh_core::element::blocking(move || spawn_software_output(c, p, e))
+                .await
+                .unwrap_or_else(|_| Err("音频播放初始化线程异常退出".into()));
+            match opened {
+                Ok(out) => *output = Some(out),
+                Err(err) => {
+                    ctl.playing.set(false);
+                    ctl.message.set(format!("无法播放音频：{err}"));
+                    return;
+                }
+            }
+        }
+        if let Ok(mut guard) = cursor.lock() {
+            if guard.position_ms() >= duration_ms && duration_ms > 0 {
+                guard.seek_ms(0);
+                pos_ms.store(0, Ordering::Release);
+                ctl.position.set(0);
+            }
+            guard.play();
+        }
+        ended.store(false, Ordering::Release);
+        if let Some(out) = output.as_ref() {
+            let _ = out.tx.send(PlaybackMsg::Play);
+        }
+        ctl.playing.set(true);
+    }
+
+    if init.want_play {
+        start_output(ctl, duration_ms, &cursor, &pos_ms, &ended, &mut output).await;
+    }
+
+    loop {
+        tokio::select! {
+            _ = async { nsh_core::element::next_frame().await }, if ctl.playing.get_untracked() => {
+                let pos = pos_ms.load(Ordering::Acquire);
+                ctl.position.set(if duration_ms == 0 { pos } else { pos.min(duration_ms) });
+                if ended.swap(false, Ordering::AcqRel) {
+                    ctl.playing.set(false);
+                    ctl.position.set(duration_ms);
+                    if let Some(out) = output.as_ref() {
+                        let _ = out.tx.send(PlaybackMsg::Pause);
+                    }
+                }
+            },
+            command = rx.recv() => match command {
+                None => break,
+                Some(Command::Toggle) => {
+                    if ctl.playing.get_untracked() {
+                        if let Ok(mut guard) = cursor.lock() {
+                            guard.pause();
+                        }
+                        if let Some(out) = output.as_ref() {
+                            let _ = out.tx.send(PlaybackMsg::Pause);
+                        }
+                        ctl.playing.set(false);
+                    } else {
+                        start_output(ctl, duration_ms, &cursor, &pos_ms, &ended, &mut output).await;
+                    }
+                },
+                Some(Command::Seek(ms, play)) => {
+                    let clamped = if duration_ms == 0 { ms } else { ms.min(duration_ms) };
+                    if let Ok(mut guard) = cursor.lock() {
+                        guard.seek_ms(clamped);
+                    }
+                    pos_ms.store(clamped, Ordering::Release);
+                    ended.store(false, Ordering::Release);
+                    ctl.position.set(clamped);
+                    if play {
+                        start_output(ctl, duration_ms, &cursor, &pos_ms, &ended, &mut output).await;
+                    }
+                },
+                Some(Command::Mute) => {
+                    let muted = !ctl.muted.get_untracked();
+                    if let Ok(mut guard) = cursor.lock() {
+                        guard.set_muted(muted);
+                    }
+                    ctl.muted.set(muted);
+                },
+                Some(Command::Rate) => {
+                    let i = (ctl.rate.get_untracked() + 1) % RATES.len();
+                    if let Ok(mut guard) = cursor.lock() {
+                        guard.set_rate(RATES[i]);
+                    }
+                    ctl.rate.set(i);
+                }
+            }
+        }
+    }
+}
+
 impl Transport {
     pub(super) fn new(s: Studio, doc: state::Document) -> Option<Self> {
         let file = computed(move || doc.recording.with(|r| r.file.clone()));
@@ -197,84 +825,21 @@ impl Transport {
             }
             return Some(ctl);
         }
-        let Ok(src) = reqwest::Url::from_file_path(path?) else {
+        let path = path?;
+        if needs_software_playback(&path) {
+            spawn(async move {
+                run_software_transport(path, ctl, rx, SoftwareInit::default()).await;
+            });
+            return Some(ctl);
+        }
+        let Ok(src) = reqwest::Url::from_file_path(&path) else {
             s.message.set("无法定位回听文件".into());
             return None;
         };
         spawn(async move {
-            let mut player = audio_player(src.as_str(), Default::default());
-            player.preload();
-            let mut pending = None;
-            let mut loaded = false;
-            let mut clock = Playhead::default();
-            let mut frame = std::time::Instant::now();
-            let mut buffering = false;
-            loop {
-                tokio::select! {
-                    now=async{nsh_core::element::next_frame().await},if ctl.playing.get_untracked() && !buffering=>{
-                        let step=now.saturating_duration_since(frame).as_secs_f64()*1000.*f64::from(RATES[ctl.rate.get_untracked()]);
-                        frame=now;
-                        let ms=clock.advance(step);
-                        let limit=ctl.duration.get_untracked();
-                        ctl.position.set(if limit==0 {ms} else {ms.min(limit)});
-                    },
-                    command=rx.recv()=>match command{
-                        None=>break,
-                        Some(Command::Toggle)=>{
-                            if ctl.playing.get_untracked(){player.pause()}else{
-                                if ctl.position.get_untracked()>=ctl.duration.get_untracked(){player.seek(Duration::ZERO);clock.reset(0);ctl.position.set(0)}
-                                player.play()
-                            }
-                        },
-                        Some(Command::Seek(ms,play))=>{
-                            if loaded{player.seek(Duration::from_millis(ms))}else{pending=Some(ms)}
-                            clock.reset(ms);
-                            frame=std::time::Instant::now();
-                            ctl.position.set(ms);
-                            if play{player.play()}
-                        },
-                        Some(Command::Mute)=>{
-                            let mut options=player.settings();
-                            let muted=!ctl.muted.get_untracked();
-                            options.volume=if muted{0.}else{1.};
-                            player.set_settings(options);
-                            ctl.muted.set(muted)
-                        },
-                        Some(Command::Rate)=>{
-                            let mut options=player.settings();
-                            let i=(ctl.rate.get_untracked()+1)%RATES.len();
-                            options.rate=RATES[i];
-                            player.set_settings(options);
-                            ctl.rate.set(i)
-                        }
-                    },
-                    event=player.next()=>match event{
-                        None=>break,
-                        Some(AudioEvent::Playing)=>{
-                            frame=std::time::Instant::now();
-                            ctl.playing.set(true)
-                        },
-                        Some(AudioEvent::Buffer{buffering:waiting})=>{
-                            buffering=waiting;
-                            frame=std::time::Instant::now();
-                        },
-                        Some(AudioEvent::Paused)=>ctl.playing.set(false),
-                        Some(AudioEvent::Ended)=>{ctl.playing.set(false);ctl.position.set(ctl.duration.get_untracked())},
-                        Some(AudioEvent::Load{duration})=>{loaded=true;if let Some(d)=duration{ctl.duration.set(d.as_millis() as u64)} if let Some(ms)=pending.take(){player.seek(Duration::from_millis(ms))}},
-                        Some(AudioEvent::Progress{position,duration})=>{
-                            let ms=position.as_millis() as u64;
-                            if ctl.playing.get_untracked() && !buffering {
-                                clock.audio=ms as f64;
-                            } else {
-                                clock.reset(ms);
-                                ctl.position.set(ms);
-                            }
-                            if let Some(d)=duration{ctl.duration.set(d.as_millis() as u64)}
-                        },
-                        Some(AudioEvent::Failed{message,..})=>{loaded=false;ctl.playing.set(false);s.message.set(format!("无法播放音频：{message}"))},
-                        _=>{}
-                    }
-                }
+            let fallback = run_native_transport(src.as_str(), ctl, &mut rx).await;
+            if let Some(init) = fallback {
+                run_software_transport(path, ctl, rx, init).await;
             }
         });
         Some(ctl)
@@ -1433,5 +1998,61 @@ mod tests {
         let third = find_next_timestamp_token(rest2).expect("bare h:mm:ss");
         assert_eq!((third.2, &rest2[third.0..third.1]), (3_750_000, "1:02:30"));
         assert!(find_next_timestamp_token("比例 10:200 或 12:99").is_none());
+    }
+
+    #[test]
+    fn needs_software_playback_matches_non_native_containers() {
+        for ext in ["clip.ogg", "voice.OPUS", "video.webm", "talk.mkv", "memo.caf"] {
+            assert!(needs_software_playback(std::path::Path::new(ext)), "{ext}");
+        }
+        for ext in ["clip.mp3", "voice.wav", "memo.m4a", "video.mp4"] {
+            assert!(!needs_software_playback(std::path::Path::new(ext)), "{ext}");
+        }
+    }
+
+    #[test]
+    fn software_cursor_resamples_with_rate_mute_and_seek() {
+        // 4 samples at 1000 Hz => 4 ms total.
+        let mut cursor = SoftwareCursor::new(Arc::from([0.0_f32, 0.5, 1.0, 0.5]), 1000);
+        assert_eq!(cursor.duration_ms(), 4);
+        cursor.play();
+
+        // 2x oversample (output_rate=2000 Hz) at 1.0x rate => step = 0.5 source frame / output frame.
+        // 2 stereo frames = 4 interleaved samples => frame_pos 0.0 (0.0) and 0.5 (0.25).
+        let mut stereo = [0.0_f32; 4];
+        assert!(!cursor.render_interleaved(&mut stereo, 2, 2000));
+        assert!((stereo[0] - 0.0).abs() < 1e-6);
+        assert!((stereo[1] - 0.0).abs() < 1e-6);
+        assert!((stereo[2] - 0.25).abs() < 1e-6);
+        assert!((stereo[3] - 0.25).abs() < 1e-6);
+        assert_eq!(cursor.position_ms(), 1);
+
+        // Seek to 2 ms (frame 2 => sample 1.0), double speed (2.0x at 2000 Hz => step = 1.0),
+        // then render 3 mono frames: covers frame 2 (1.0), frame 3 (0.5), and hits EOF padding 0.0.
+        cursor.seek_ms(2);
+        assert_eq!(cursor.position_ms(), 2);
+        cursor.set_rate(2.0);
+        let mut mono = [0.0_f32; 3];
+        assert!(cursor.render_interleaved(&mut mono, 1, 2000));
+        assert!((mono[0] - 1.0).abs() < 1e-6);
+        assert!((mono[1] - 0.5).abs() < 1e-6);
+        assert!((mono[2] - 0.0).abs() < 1e-6);
+        assert!(cursor.ended);
+        assert!(!cursor.playing);
+        assert_eq!(cursor.position_ms(), 4);
+
+        // Playing again from EOF rewinds to 0; muted outputs silence while still advancing position.
+        cursor.set_muted(true);
+        cursor.set_rate(1.0);
+        cursor.play();
+        assert_eq!(cursor.position_ms(), 0);
+        let mut muted_out = [1.0_f32; 2];
+        assert!(!cursor.render_interleaved(&mut muted_out, 1, 1000));
+        assert_eq!(muted_out, [0.0, 0.0]);
+        assert_eq!(cursor.position_ms(), 2);
+
+        // Clamped seek past duration stops cleanly at end.
+        cursor.seek_ms(999);
+        assert_eq!(cursor.position_ms(), 4);
     }
 }

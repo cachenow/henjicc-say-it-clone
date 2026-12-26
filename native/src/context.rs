@@ -11,7 +11,8 @@ mod redact;
 #[allow(dead_code)]
 mod pointing;
 pub(crate) mod dynamic {
-    pub(crate) use super::pointing::{PointerGesture, PointerTracker};
+    #[allow(unused_imports)]
+    pub(crate) use super::pointing::{PointerGesture, PointerTracker, phrase_around, phrase_at};
 
     #[derive(Clone, Debug, PartialEq)]
     pub(crate) struct DynamicEntry {

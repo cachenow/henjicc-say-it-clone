@@ -424,6 +424,7 @@ struct ActiveDevOpState {
 
 static DEV_API_STATE: OnceLock<Arc<Mutex<DevApiSnapshot>>> = OnceLock::new();
 static DEV_API_HANDLE: OnceLock<DevApiHandle> = OnceLock::new();
+static DEV_API_START_LOCK: Mutex<()> = Mutex::new(());
 static DEV_API_ENABLED: AtomicBool = AtomicBool::new(false);
 static DICTATION_TRACKING: AtomicBool = AtomicBool::new(false);
 static ACTIVE_DEV_OP: OnceLock<Mutex<ActiveDevOpState>> = OnceLock::new();
@@ -727,6 +728,34 @@ pub(crate) fn sync_dev_api_context(s: Studio) {
     }
 }
 
+fn persist_api_token(token: &str) {
+    let Some(data_dir) = crate::settings_ext::effective_data_dir() else {
+        return;
+    };
+    if !data_dir.is_dir() {
+        return;
+    }
+    let Ok(_guard) = crate::settings_ext::try_enter_data_write() else {
+        return;
+    };
+    let dir = data_dir.join("dev-traces");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("api-token");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut f) = opts.open(path) {
+        use std::io::Write;
+        let _ = f.write_all(token.as_bytes());
+    }
+}
+
 pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
     if !DEV_API_ENABLED.load(Ordering::Acquire) {
         return None;
@@ -734,25 +763,46 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
     if let Some(handle) = DEV_API_HANDLE.get() {
         return Some((handle.url.clone(), handle.token.clone()));
     }
-    let rt = engine::local_runtime().ok()?;
+    let _guard = DEV_API_START_LOCK.lock().ok()?;
+    if let Some(handle) = DEV_API_HANDLE.get() {
+        return Some((handle.url.clone(), handle.token.clone()));
+    }
+    let handle = start_dev_api_server(Some(DEV_API_PORT), true)?;
+    let pair = (handle.url.clone(), handle.token.clone());
+    let _ = DEV_API_HANDLE.set(handle);
+    Some(pair)
+}
+
+fn start_dev_api_server(preferred_port: Option<u16>, persist_token: bool) -> Option<DevApiHandle> {
     let token = format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
-    let std_listener = std::net::TcpListener::bind(("127.0.0.1", DEV_API_PORT))
-        .or_else(|_| std::net::TcpListener::bind("127.0.0.1:0"))
-        .ok()?;
+    let std_listener = match preferred_port {
+        Some(p) => std::net::TcpListener::bind(("127.0.0.1", p))
+            .or_else(|_| std::net::TcpListener::bind("127.0.0.1:0"))
+            .ok()?,
+        None => std::net::TcpListener::bind("127.0.0.1:0").ok()?,
+    };
     let port = std_listener.local_addr().ok()?.port();
     std_listener.set_nonblocking(true).ok()?;
-    let tokio_listener = {
-        let _guard = rt.enter();
-        tokio::net::TcpListener::from_std(std_listener).ok()?
-    };
     let url = format!("http://127.0.0.1:{port}");
     let shared = api_snapshot().clone();
     let token_srv = token.clone();
-    rt.spawn(async move {
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+    std::thread::Builder::new()
+        .name("sayit-dev-api".into())
+        .spawn(move || {
+            let Ok(rt) = engine::local_runtime() else {
+                let _ = ready_tx.send(false);
+                return;
+            };
+            rt.block_on(async move {
+                let Ok(tokio_listener) = tokio::net::TcpListener::from_std(std_listener) else {
+                    let _ = ready_tx.send(false);
+                    return;
+                };
         use axum::{
             Json, Router,
             extract::{Path as AxumPath, Query, State},
@@ -2553,13 +2603,18 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
                 token: token_srv,
                 port,
             });
-        let _ = axum::serve(tokio_listener, app).await;
-    });
-    let _ = DEV_API_HANDLE.set(DevApiHandle {
-        url: url.clone(),
-        token: token.clone(),
-    });
-    Some((url, token))
+                let _ = ready_tx.send(true);
+                let _ = axum::serve(tokio_listener, app).await;
+            });
+        })
+        .ok()?;
+    if !ready_rx.recv().unwrap_or(false) {
+        return None;
+    }
+    if persist_token {
+        persist_api_token(&token);
+    }
+    Some(DevApiHandle { url, token })
 }
 
 fn daily_runs_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -4538,4 +4593,58 @@ fn dev_api_contract_bottleneck_and_overlap_alignment() {
     assert!(acquire_dev_api_op("smart-test").is_err());
     assert!(on_dictation_started());
     SMART_EVAL_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+}
+
+#[cfg(test)]
+#[test]
+fn dev_api_serves_loopback_http_and_enforces_bearer_token() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let prev_enabled = DEV_API_ENABLED.swap(true, Ordering::AcqRel);
+    let handle =
+        start_dev_api_server(None, false).expect("dev api should stay alive on background thread");
+    let addr = handle
+        .url
+        .strip_prefix("http://")
+        .expect("dev api url must be http://127.0.0.1:<port>");
+
+    let send_get = |auth: Option<&str>| -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).expect("connect to loopback dev api");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .ok();
+        let mut req = format!("GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+        if let Some(tok) = auth {
+            req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).expect("write HTTP request");
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).expect("read HTTP response");
+        let status = raw
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .expect("HTTP response should include status code");
+        let body = raw
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_owned())
+            .unwrap_or_default();
+        (status, body)
+    };
+
+    let (unauth_status, _) = send_get(None);
+    assert_eq!(unauth_status, 401);
+
+    let (wrong_status, _) = send_get(Some("invalid-token"));
+    assert_eq!(wrong_status, 401);
+
+    let (ok_status, ok_body) = send_get(Some(&handle.token));
+    assert_eq!(ok_status, 200);
+    let json: serde_json::Value = serde_json::from_str(&ok_body).expect("200 body must be JSON");
+    assert_eq!(json["app"], "sayit-nsh");
+
+    DEV_API_ENABLED.store(prev_enabled, Ordering::Release);
 }

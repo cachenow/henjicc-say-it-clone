@@ -3326,6 +3326,21 @@ fn stream(
         })
         .map_err(|e| e.to_string())?;
     let mut deadline = None;
+    let mut last_keepalive = Instant::now();
+    let event_error = |e: &serde_json::Value, fallback: &str| -> String {
+        e.get("message")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| e.get("error").and_then(serde_json::Value::as_str))
+            .or_else(|| {
+                e.get("error")
+                    .and_then(|err| err.get("message"))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback)
+            .to_owned()
+    };
     loop {
         let (events, notify) = match &runtime {
             Session::Builtin(r) => {
@@ -3346,7 +3361,9 @@ fn stream(
                         send(Reply::Ready)?;
                     }
                     Some("finished") if deadline.is_some() => return Ok(()),
-                    Some("error" | "finished") => return Err("同传会话提前结束".into()),
+                    Some("error" | "finished") => {
+                        return Err(event_error(e, "同传会话提前结束"));
+                    }
                     _ if ready => {
                         if let Some(part) = interpret_event(e, options.audio)? {
                             send(Reply::Interpreted(part))?;
@@ -3361,17 +3378,36 @@ fn stream(
                 Some("final") => send(Reply::Final(text()))?,
                 Some("partial") => send(Reply::Partial(text()))?,
                 Some("completed" | "finished") if deadline.is_some() => return Ok(()),
-                Some("error" | "completed" | "finished") => return Err("会话提前结束".into()),
+                Some("error" | "completed" | "finished") => {
+                    return Err(event_error(e, "会话提前结束"));
+                }
                 _ => {}
             }
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err("等待识别结果超时".into());
         }
+        if last_keepalive.elapsed() >= Duration::from_secs(1) {
+            match &runtime {
+                Session::Connector(r) | Session::Interpreter(r) => {
+                    let _ = r.refresh_deadline(Duration::from_secs(15));
+                }
+                Session::Builtin(r) => {
+                    let _ = r.refresh_deadline(Duration::from_secs(15));
+                }
+            }
+            last_keepalive = Instant::now();
+        }
+        let keepalive_wait = Duration::from_secs(1).saturating_sub(last_keepalive.elapsed());
         let frame = tauri::async_runtime::block_on(async {
+            let mut keepalive = tokio::time::interval_at(
+                tokio::time::Instant::now() + keepalive_wait,
+                Duration::from_secs(1),
+            );
             tokio::select! {
                input=rx.recv(),if deadline.is_none()=>Some(input),
                _=notify.notified()=>None,
+               _=keepalive.tick(),if deadline.is_none()=>None,
                _=tokio::time::sleep(Duration::from_millis(250)),if deadline.is_some()=>None,
             }
         });

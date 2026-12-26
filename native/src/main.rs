@@ -50,6 +50,17 @@ fn adaptive_initial_size() -> (i32, i32) {
     (1060, 720)
 }
 
+#[cfg(any(windows, test))]
+fn sayit_file_types() -> Vec<nsh_core::file_type::FileType> {
+    nsh_core::file_type::file_types_from_json(&serde_json::json!([
+        {
+            "name": "说吧! 扩展包",
+            "extensions": ["sayit"],
+            "mimeTypes": ["application/x-sayit-package"],
+        }
+    ]))
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 fn main() -> std::process::ExitCode {
     #[cfg(windows)]
@@ -71,6 +82,13 @@ fn main() -> std::process::ExitCode {
     #[cfg(windows)]
     {
         use nsh_platform_windows::{AppOptions, AppSource, Limits, run_app};
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+        };
+        // 在计算初始窗口尺寸前启用 Per-Monitor V2 DPI 感知，确保工作区与系统缩放按真实 DPI 计算。
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
         run_app(
             AppSource::Rust(root),
             AppOptions {
@@ -79,6 +97,7 @@ fn main() -> std::process::ExitCode {
                     .into_owned(),
                 icon: embedded_icon_path(),
                 single_instance: true,
+                file_types: sayit_file_types(),
                 size: adaptive_initial_size(),
                 limits: Limits::standalone(),
                 ..Default::default()
@@ -87,4 +106,19 @@ fn main() -> std::process::ExitCode {
     }
     #[cfg(target_os = "macos")]
     nsh_macos_app::run_rust(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn sayit_file_type_matches_extension_case_insensitively() {
+        let types = sayit_file_types();
+        assert_eq!(types.len(), 1);
+        assert!(types[0].matches(Path::new("demo.sayit")));
+        assert!(types[0].matches(Path::new("BUNDLE.SAYIT")));
+        assert!(!types[0].matches(Path::new("notes.txt")));
+    }
 }

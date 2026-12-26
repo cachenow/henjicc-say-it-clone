@@ -129,6 +129,71 @@ mod resampler;
 use resampler::MonoResampler;
 const TARGET_SAMPLE_RATE: u32 = online::SAMPLE_RATE as u32;
 
+/// 解码音视频文件的首个可解码音轨为单声道 16kHz f32 PCM，按块流式消费。
+/// macOS 下 Symphonia 解码失败时回退至 CoreAudio (`macos_native::decode_audio_file`)。
+pub(crate) fn decode_audio_to_pcm_chunks(
+    path: &Path,
+    mut check_cancel: impl FnMut() -> Result<(), String>,
+    mut consume: impl FnMut(&[f32]) -> Result<(), String>,
+) -> Result<u64, String> {
+    check_cancel()?;
+    let path_str = path.to_str().ok_or("文件路径不是有效的 Unicode")?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let count = decode::decode_with_symphonia(path_str, &mut check_cancel, &mut consume)?;
+        check_cancel()?;
+        Ok(count)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // 原生回退可能发生在主解码器已产出部分音频之后，macOS 先完整缓冲以便从头回退，
+        // 避免同一段语音重复送入识别器。
+        let mut samples = Vec::new();
+        match decode::decode_with_symphonia(path_str, &mut check_cancel, &mut |chunk| {
+            samples.extend_from_slice(chunk);
+            Ok(())
+        }) {
+            Ok(_) => {}
+            Err(primary_error) => {
+                check_cancel()?;
+                drop(samples);
+                samples = crate::macos_native::decode_audio_file(path).map_err(|native_error| {
+                    format!("{primary_error}；macOS 原生音频解码也失败：{native_error}")
+                })?;
+            }
+        }
+        for chunk in samples.chunks(4096) {
+            check_cancel()?;
+            consume(chunk)?;
+        }
+        check_cancel()?;
+        Ok(samples.len() as u64)
+    }
+}
+
+/// 将音视频文件解码为完整单声道 16kHz f32 PCM，供跨格式软件回放使用，支持中途取消。
+pub(crate) fn decode_audio_to_pcm(
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<(Vec<f32>, u32), String> {
+    let mut samples = Vec::new();
+    decode_audio_to_pcm_chunks(
+        path,
+        || {
+            if cancel.load(Ordering::Acquire) {
+                Err("已取消音频解码".into())
+            } else {
+                Ok(())
+            }
+        },
+        |chunk| {
+            samples.extend_from_slice(chunk);
+            Ok(())
+        },
+    )?;
+    Ok((samples, TARGET_SAMPLE_RATE))
+}
+
 pub(crate) fn import_sound(file: &Path) -> Result<Vec<u8>, String> {
     if std::fs::metadata(file).map_err(|e| e.to_string())?.len() > 2 * 1024 * 1024 {
         return Err("自定义提示音文件不能超过 2 MB".into());
@@ -144,10 +209,10 @@ pub(crate) fn import_sound(file: &Path) -> Result<Vec<u8>, String> {
         },
     )
     .map_err(|e| e.to_string())?;
-    decode::decode_with_symphonia(
-        file.to_str().ok_or("文件路径不是有效的 Unicode")?,
-        &mut || Ok(()),
-        &mut |samples| {
+    decode_audio_to_pcm_chunks(
+        file,
+        || Ok(()),
+        |samples| {
             if writer.len() as usize + samples.len() > TARGET_SAMPLE_RATE as usize * 60 {
                 return Err("提示音长度不能超过 1 分钟".into());
             }
@@ -167,10 +232,10 @@ pub fn waveform(path: &Path) -> Result<(Vec<f32>, u64), String> {
     let mut count = 0usize;
     let mut peaks = Vec::new();
     let bucket = TARGET_SAMPLE_RATE as usize / 10;
-    decode::decode_with_symphonia(
-        path.to_str().ok_or("文件路径不是有效的 Unicode")?,
-        &mut || Ok(()),
-        &mut |pcm| {
+    decode_audio_to_pcm_chunks(
+        path,
+        || Ok(()),
+        |pcm| {
             for &v in pcm {
                 if count % bucket == 0 {
                     peaks.push(0f32)
@@ -1197,13 +1262,14 @@ fn file_transcription_cache_key(
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0u128, |d| d.as_nanos());
-    let (model_id, impl_rev) = if let Some(m) = online {
+    let (model_id, impl_rev, supports_context) = if let Some(m) = online {
         let rev = if let Some((ext_id, digest)) = &m.extension {
             format!("plugin:{ext_id}:{digest}")
         } else {
             String::new()
         };
-        (format!("{}:{}", m.provider, m.id), rev)
+        // 云端文件转写/字幕生成不注入个人背景 context（cloud::Session::open 对 Source::File 置空）。
+        (format!("{}:{}", m.provider, m.id), rev, false)
     } else if let Some(extra_id) = settings
         .selection
         .extra_local_asr
@@ -1214,14 +1280,21 @@ fn file_transcription_cache_key(
         && extra.kind() == crate::packs::ExtraPackKind::Asr
         && extra.mode(settings) != crate::application::LocalModelMode::Off
     {
-        (extra.manifest.id, extra.manifest.version)
+        let supports_context = extra.manifest.supports_context();
+        (extra.manifest.id, extra.manifest.version, supports_context)
     } else {
         let pack = Package::Speech(settings.speech_model(usage));
         let manifest = pack.manifest_for(settings);
-        (manifest.id, manifest.version)
+        let supports_context = manifest.supports_context();
+        (manifest.id, manifest.version, supports_context)
     };
     let hotwords: Vec<String> = settings.hotwords().collect();
-    let is_transcript = page == Page::Transcript;
+    let is_file_transcription = matches!(page, Page::Transcript | Page::Captions);
+    let context = if supports_context {
+        settings.render_context_preview()
+    } else {
+        String::new()
+    };
     let material = json!({
         "path": canon,
         "size": meta.len(),
@@ -1229,11 +1302,11 @@ fn file_transcription_cache_key(
         "app": env!("CARGO_PKG_VERSION"),
         "implementation": impl_rev,
         "model": model_id,
-        "languageHints": if is_transcript { &settings.transcription_language_hints[..] } else { &[] },
-        "diarization": is_transcript && settings.diarization_enabled,
-        "speakerCount": if is_transcript && settings.diarization_enabled { settings.speaker_count } else { None },
+        "languageHints": if is_file_transcription { &settings.transcription_language_hints[..] } else { &[] },
+        "diarization": is_file_transcription && settings.diarization_enabled,
+        "speakerCount": if is_file_transcription && settings.diarization_enabled { settings.speaker_count } else { None },
         "hotwords": hotwords,
-        "context": "",
+        "context": context,
     });
     let digest = Sha256::digest(material.to_string().as_bytes());
     Some(digest.iter().map(|b| format!("{b:02x}")).collect())
@@ -2004,8 +2077,31 @@ impl Job {
                     "连接云端识别"
                 }))?;
                 Box::new(move || {
-                    cloud::Session::open(self, model)
-                        .map(|s| recognition::Session::Cloud(Box::new(s)))
+                    let session = if self.page == Page::Captions
+                        && let Source::File(path, file_usage) = &self.source
+                    {
+                        // 生成字幕的文件识别与录音转写共用同一套语言提示/说话人分离请求参数，
+                        // 确保两页命中同一磁盘缓存且不误触发实时字幕静音断流。
+                        let file_job = Job {
+                            corrections: Vec::new(),
+                            page: Page::Transcript,
+                            command: String::new(),
+                            dev_screen: String::new(),
+                            cue_dir: self.cue_dir.clone(),
+                            mic: self.mic.clone(),
+                            credentials: self.credentials.clone(),
+                            source: Source::File(path.clone(), *file_usage),
+                            settings: self.settings.clone(),
+                            ask: AskRuntime::default(),
+                            stop: self.stop.clone(),
+                            cancel: self.cancel.clone(),
+                            tx: self.tx.clone(),
+                        };
+                        cloud::Session::open(&file_job, model)?
+                    } else {
+                        cloud::Session::open(self, model)?
+                    };
+                    Ok(recognition::Session::Cloud(Box::new(session)))
                 })
             } else {
                 self.send(Event::Status("载入本地识别模型"))?;
@@ -2506,16 +2602,16 @@ impl Job {
                     // 云端文件识别直传原始音频文件，不经 Symphonia 转码膨胀为未压缩 WAV。
                     return Ok(session);
                 }
-                decode::decode_with_symphonia(
-                    path.to_str().ok_or("文件路径不是有效的 Unicode")?,
-                    &mut || {
+                decode_audio_to_pcm_chunks(
+                    path,
+                    || {
                         if self.stop.requested() {
                             Err("已取消转写".into())
                         } else {
                             Ok(())
                         }
                     },
-                    &mut |pcm| {
+                    |pcm| {
                         meter(pcm)?;
                         feed(&mut session, pcm)
                     },
@@ -5438,5 +5534,78 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn file_transcription_cache_key_shares_transcript_and_captions_and_tracks_model_context() {
+        let path = std::env::temp_dir().join(format!(
+            "sayit-cache-key-{}.wav",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, b"RIFFtestaudio").unwrap();
+
+        let mut prefs = Preferences::default();
+        prefs.transcription_language_hints = vec!["zh".into(), "en".into()];
+        prefs.diarization_enabled = true;
+        prefs.speaker_count = Some(2);
+        prefs
+            .selection
+            .recognition
+            .insert(Recognition::File, SpeechModel::Qwen06);
+
+        let k_transcript =
+            file_transcription_cache_key(&path, Page::Transcript, &prefs, Recognition::File, None)
+                .unwrap();
+        let k_captions =
+            file_transcription_cache_key(&path, Page::Captions, &prefs, Recognition::File, None)
+                .unwrap();
+        assert_eq!(
+            k_transcript, k_captions,
+            "转写与生成字幕同文件同参数应命中同一缓存键"
+        );
+
+        let mut with_ctx = prefs.clone();
+        with_ctx.context = "讨论架构评审与声学参数".into();
+        let k_qwen_ctx = file_transcription_cache_key(
+            &path,
+            Page::Transcript,
+            &with_ctx,
+            Recognition::File,
+            None,
+        )
+        .unwrap();
+        assert_ne!(
+            k_transcript, k_qwen_ctx,
+            "支持上下文的本地模型应将渲染后的 context 计入缓存键"
+        );
+
+        let mut no_ctx_model = prefs.clone();
+        no_ctx_model
+            .selection
+            .recognition
+            .insert(Recognition::File, SpeechModel::Cohere);
+        let k_cohere_plain = file_transcription_cache_key(
+            &path,
+            Page::Transcript,
+            &no_ctx_model,
+            Recognition::File,
+            None,
+        )
+        .unwrap();
+        no_ctx_model.context = "讨论架构评审与声学参数".into();
+        let k_cohere_ctx = file_transcription_cache_key(
+            &path,
+            Page::Transcript,
+            &no_ctx_model,
+            Recognition::File,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            k_cohere_plain, k_cohere_ctx,
+            "不支持上下文的模型更改 context 不应使缓存失效"
+        );
+
+        let _ = std::fs::remove_file(path);
     }
 }

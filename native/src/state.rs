@@ -577,7 +577,6 @@ pub struct Studio {
     pub broadcast: crate::broadcast::Output,
     pub floating: Signal<bool>,
     pub orb_menu: Signal<bool>,
-    caption_media: Signal<Option<std::path::PathBuf>>,
     align_media: Signal<Option<std::path::PathBuf>>,
     transcript_media: Signal<Option<std::path::PathBuf>>,
     pub modal: Signal<Option<(Page, usize)>>,
@@ -660,6 +659,23 @@ fn resolve_preserved_dictation_text(raw: &str, live: &str) -> String {
         raw.trim().to_owned()
     } else {
         live.trim().to_owned()
+    }
+}
+
+fn meeting_auto_transcribe_skip_reason(
+    file_busy: bool,
+    online_asr: Result<bool, String>,
+    has_local_asr: bool,
+) -> Option<String> {
+    if file_busy {
+        return Some("已有转写或文稿对齐在进行，未自动识别".into());
+    }
+    match online_asr {
+        Ok(true) => None,
+        Ok(false) if has_local_asr => None,
+        Ok(false) => Some("未配置可用的录音识别模型，未自动识别".into()),
+        Err(err) if !err.trim().is_empty() => Some(format!("未自动识别：{err}")),
+        Err(_) => Some("未配置可用的录音识别模型，未自动识别".into()),
     }
 }
 
@@ -1561,7 +1577,6 @@ impl Studio {
             ),
             floating: signal(false),
             orb_menu: signal(false),
-            caption_media: signal(None),
             align_media: signal(None),
             transcript_media: signal(None),
             modal: signal(
@@ -1989,6 +2004,9 @@ impl Studio {
         self.message.set(msg);
         self.message_seq.update(|n| *n = n.wrapping_add(1));
     }
+    pub fn show_error(self, text: impl Into<String>) {
+        self.show_toast(text, ToastTone::Err);
+    }
     pub fn show_toast_with_action(
         self,
         text: impl Into<String>,
@@ -2002,6 +2020,30 @@ impl Studio {
         self.toast_tone.set(Some((msg.clone(), tone)));
         self.message.set(msg);
         self.message_seq.update(|n| *n = n.wrapping_add(1));
+    }
+    fn show_smart_polish_fallback_toast(
+        self,
+        message: String,
+        raw_text: String,
+        open_history: bool,
+    ) {
+        if open_history {
+            self.show_toast_with_action(message, ToastTone::Err, "查看历史", move || {
+                self.go(Page::History);
+            });
+        } else {
+            self.show_toast_with_action(message, ToastTone::Err, "复制原文", move || {
+                let copy_text = raw_text.clone();
+                spawn(async move {
+                    match set_clipboard_text(copy_text).await {
+                        ClipboardWrite::Failed => self.show_error("无法复制到系统剪贴板"),
+                        ClipboardWrite::Written | ClipboardWrite::Requested => {
+                            self.show_toast("原文已复制到剪贴板", ToastTone::Info);
+                        }
+                    }
+                });
+            });
+        }
     }
 
     pub fn try_go(self, page: Page) -> bool {
@@ -3128,14 +3170,34 @@ impl Studio {
                 }
                 self.transcript_media.set(Some(path.clone()));
                 self.meeting_saved_path.set(Some(path.clone()));
-                self.meeting_warning.set(warning.clone());
                 self.meeting_error.set(String::new());
                 let from_overlay = crate::recorder_overlay::take_stopped_from_overlay();
+                let skip_reason = meeting_auto_transcribe_skip_reason(
+                    self.file_busy.get_untracked().is_some(),
+                    self.prefs.with_untracked(|p| {
+                        p.online_asr(Recognition::File)
+                            .map(|v| v.is_some())
+                            .map_err(str::to_owned)
+                    }),
+                    self.has_local_asr(Recognition::File),
+                );
+                let combined_warning = match (&warning, &skip_reason) {
+                    (w, Some(reason)) if !w.is_empty() => format!("{w}；{reason}"),
+                    (_, Some(reason)) => reason.clone(),
+                    (w, None) => w.clone(),
+                };
+                self.meeting_warning.set(combined_warning.clone());
                 let filename = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let saved_notice = if !warning.is_empty() {
+                let saved_notice = if let Some(reason) = &skip_reason {
+                    if !warning.is_empty() {
+                        format!("录音已保存（{filename}），{warning}；{reason}")
+                    } else {
+                        format!("录音已保存（{filename}）；{reason}")
+                    }
+                } else if !warning.is_empty() {
                     format!("录音已保存（{filename}），{warning}")
                 } else {
                     format!("录音已保存：{filename}")
@@ -3144,23 +3206,15 @@ impl Studio {
                     let prefs = self.prefs.get_untracked();
                     crate::indicator::show_notice(&prefs, &saved_notice);
                 }
-                // 仅在无警告时自动切到转写页，有单轨失败等警告时留在会议页方便用户查看。
-                if warning.is_empty()
+                // 仅在无警告且将自动转写时切到转写页，有单轨失败或未自动识别提示时留在会议页方便用户查看。
+                if combined_warning.is_empty()
                     && self.page.get_untracked() == Page::Transcript
                     && self.layout.get_untracked() == Layout::Pro
                     && self.tab.get_untracked() == 1
                 {
                     self.tab.set(0);
                 }
-                let can_transcribe = self.file_busy.get_untracked().is_none()
-                    && self.prefs.with_untracked(|p| {
-                        match p.online_asr(Recognition::File) {
-                            Ok(Some(_)) => true,
-                            Ok(None) => self.has_local_asr(Recognition::File),
-                            Err(_) => false,
-                        }
-                    });
-                if can_transcribe {
+                if skip_reason.is_none() {
                     self.start(Page::Transcript, Source::File(path, Recognition::File));
                     if !warning.is_empty() {
                         self.message.set(warning);
@@ -3335,8 +3389,10 @@ impl Studio {
                             // 对齐主分支 dictation.rs::fail_with_raw_fallback：
                             // 智能处理失败且有原文时自动激活原窗口注入（遵从方案注入方式覆写），注入失败自动复制剪贴板。
                             let raw_text = self.session_raw_text.with(|r| r.clone());
+                            let err_detail = err.clone();
                             let target = self.output.get_untracked().map(|(t, _)| t);
                             let prefs = self.prefs.get_untracked();
+                            let history_enabled = prefs.history && prefs.save_history;
                             let is_orb = orb_active;
                             let orb_epoch = if is_orb {
                                 crate::orb::current_session_epoch()
@@ -3361,27 +3417,53 @@ impl Studio {
                                 .await
                                 .map_err(|e| e.to_string())
                                 .and_then(|r| r);
-                                let (orb_phase, notice) = match outcome {
+                                let (orb_phase, notice, toast_msg) = match outcome {
                                     Ok(true) => (
                                         sayit_overlay_core::orb::OrbPhase::Success,
                                         "智能处理失败，已注入原文",
+                                        format!("智能处理失败，已注入原文：{err_detail}"),
                                     ),
                                     Ok(false) => (
                                         sayit_overlay_core::orb::OrbPhase::Fallback,
                                         "智能处理失败，原文已复制到剪贴板",
+                                        format!("智能处理失败，原文已复制到剪贴板：{err_detail}"),
                                     ),
                                     Err(_) => (
                                         sayit_overlay_core::orb::OrbPhase::Error,
-                                        "智能处理失败，原文已保存在历史记录",
+                                        if history_enabled {
+                                            "智能处理失败，原文已保存在历史记录"
+                                        } else {
+                                            "智能处理失败，可点击复制原文"
+                                        },
+                                        if history_enabled {
+                                            format!(
+                                                "智能处理失败，原文已保存在历史记录：{err_detail}"
+                                            )
+                                        } else {
+                                            format!("智能处理失败，未能注入原文：{err_detail}")
+                                        },
                                     ),
                                 };
                                 if is_orb {
                                     crate::orb::finish_raw_fallback(
-                                        self, orb_epoch, orb_phase, 3500,
+                                        self,
+                                        orb_epoch,
+                                        orb_phase,
+                                        3500,
+                                        (orb_phase == sayit_overlay_core::orb::OrbPhase::Error)
+                                            .then(|| toast_msg.clone()),
                                     );
+                                    crate::indicator::show_notice(&prefs, notice);
                                 } else if !is_ask_capsule {
                                     crate::indicator::show_notice_if_epoch(
                                         &prefs, ind_epoch, notice,
+                                    );
+                                }
+                                if !self.exiting.get() {
+                                    self.show_smart_polish_fallback_toast(
+                                        toast_msg,
+                                        raw_text,
+                                        history_enabled,
                                     );
                                 }
                             });
@@ -4557,9 +4639,13 @@ impl Studio {
                                 && !preserve_sel
                                 && !preserved_text.trim().is_empty()
                             {
-                                doc.text.set(preserved_text);
+                                doc.text.set(preserved_text.clone());
                                 if !raw_snapshot.trim().is_empty() {
-                                    self.message.set("智能处理失败，已保留原文".into());
+                                    self.show_smart_polish_fallback_toast(
+                                        format!("智能处理失败，已保留原文：{e}"),
+                                        preserved_text,
+                                        false,
+                                    );
                                 } else {
                                     self.message.set(e);
                                 }
@@ -4629,19 +4715,18 @@ impl Studio {
             Update::Sentence(cue, words) => {
                 if self.file_cues.with(|v| v.is_empty()) {
                     doc.replace(String::new());
-                    let file_has_word_timing = page == Page::Transcript
-                        && (!words.is_empty()
-                            || self.prefs.with_untracked(|p| {
-                                match p.online_asr(Recognition::File) {
-                                    Ok(Some(m)) => m.supports_alignment_timestamps,
-                                    Err(_) => false,
-                                    Ok(None) => crate::packs::Pack::Speech(
-                                        p.speech_model(Recognition::File),
-                                    )
-                                    .manifest()
-                                    .word_timing(),
-                                }
-                            }));
+                    let file_has_word_timing = !words.is_empty()
+                        || self.prefs.with_untracked(|p| {
+                            match p.online_asr(Recognition::File) {
+                                Ok(Some(m)) => m.supports_alignment_timestamps,
+                                Err(_) => false,
+                                Ok(None) => crate::packs::Pack::Speech(
+                                    p.speech_model(Recognition::File),
+                                )
+                                .manifest()
+                                .word_timing(),
+                            }
+                        });
                     doc.recording.update(|r| {
                         r.file = self.file_source.get();
                         r.has_alignment_timestamps = file_has_word_timing;
@@ -4695,6 +4780,11 @@ impl Studio {
                     });
                     doc.track.set(cues);
                     doc.revision.update(|n| *n = n.wrapping_add(1));
+                    let is_shared_file_doc = page == Page::Transcript
+                        || (page == Page::Captions && self.file_job_tab.get() == 0);
+                    if ok && is_shared_file_doc {
+                        self.sync_shared_file_document(page);
+                    }
                 } else {
                     self.file_waveform.with(Vec::clear);
                 }
@@ -5247,15 +5337,53 @@ impl Studio {
     pub fn media(self, page: Page) -> Signal<Option<std::path::PathBuf>> {
         if page == Page::Models {
             self.comparison.file
-        } else if page == Page::Captions {
-            if self.layout.get() == Layout::Pro && self.tab.get() == 7 {
-                self.align_media
-            } else {
-                self.caption_media
-            }
+        } else if page == Page::Captions
+            && self.layout.get() == Layout::Pro
+            && self.tab.get() == 7
+        {
+            self.align_media
         } else {
             self.transcript_media
         }
+    }
+
+    /// 将文件转写与音视频生成字幕的原始识别结果互相同步，切换两页时直接复用，避免重复计费。
+    fn sync_shared_file_document(self, source_page: Page) {
+        let (source_doc, target_page, target_doc) = match source_page {
+            Page::Transcript => (self.transcript, Page::Captions, self.captions),
+            Page::Captions => (self.captions, Page::Transcript, self.transcript),
+            _ => return,
+        };
+        let rec = source_doc.recording.get_untracked();
+        if rec.raw_file_finals.is_empty() {
+            return;
+        }
+        let prefs = self.prefs.get_untracked();
+        let Ok(rendered) =
+            crate::application::format_file_cues(&rec.raw_file_finals, target_page, &prefs)
+        else {
+            return;
+        };
+        let mut cues = Vec::with_capacity(rendered.len());
+        let mut words = Vec::with_capacity(rendered.len());
+        for (c, w) in rendered {
+            cues.push(c);
+            words.push(w);
+        }
+        target_doc.replace_track(cues);
+        target_doc.recording.set(Recording {
+            words: if target_page == Page::Captions {
+                words
+            } else {
+                Vec::new()
+            },
+            file: rec.file,
+            peaks: rec.peaks,
+            duration: rec.duration,
+            raw_file_finals: rec.raw_file_finals,
+            has_alignment_timestamps: rec.has_alignment_timestamps,
+            ..Recording::default()
+        });
     }
 
     /// 切换字幕排版参数或本地规则开关时，基于已保留的原始文件识别结果即时重排。
@@ -5884,7 +6012,7 @@ impl Studio {
                     let media_sig = if is_pro_align {
                         self.align_media
                     } else {
-                        self.caption_media
+                        self.transcript_media
                     };
                     media_sig
                         .get_untracked()
@@ -6828,5 +6956,134 @@ mod tests {
         core.mount_root(&nsh_core::element::Root::new::<LiveHistoryProbe>(|| ()));
         core.commit().expect("实时听写历史落盘");
         assert!(FINISHED.load(Ordering::Acquire), "实时听写历史断言未执行完毕");
+    }
+
+    #[test]
+    fn meeting_auto_transcribe_skip_reason_reports_specific_causes() {
+        assert_eq!(
+            meeting_auto_transcribe_skip_reason(true, Ok(true), true).as_deref(),
+            Some("已有转写或文稿对齐在进行，未自动识别")
+        );
+        assert_eq!(
+            meeting_auto_transcribe_skip_reason(false, Ok(true), false),
+            None
+        );
+        assert_eq!(
+            meeting_auto_transcribe_skip_reason(false, Ok(false), true),
+            None
+        );
+        assert_eq!(
+            meeting_auto_transcribe_skip_reason(false, Ok(false), false).as_deref(),
+            Some("未配置可用的录音识别模型，未自动识别")
+        );
+        assert_eq!(
+            meeting_auto_transcribe_skip_reason(false, Err("缺少 API Key".into()), false)
+                .as_deref(),
+            Some("未自动识别：缺少 API Key")
+        );
+    }
+
+    #[test]
+    fn shared_file_media_and_recognition_results_sync_between_transcript_and_captions() {
+        static FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        #[component]
+        fn SharedFileProbe() -> impl IntoElement {
+            let s = Studio::new(false);
+            let audio = std::path::PathBuf::from("meeting-sample.ogg");
+            let align_audio = std::path::PathBuf::from("script-sample.wav");
+
+            // 转写与音视频生成字幕（tab 0）共享所选媒体文件，专业模式文稿对齐（tab 7）保持独立。
+            s.layout.set(Layout::Pro);
+            s.tab.set(0);
+            s.media(Page::Transcript).set(Some(audio.clone()));
+            assert_eq!(s.media(Page::Captions).get_untracked(), Some(audio.clone()));
+            s.tab.set(7);
+            assert_eq!(s.media(Page::Captions).get_untracked(), None);
+            s.media(Page::Captions).set(Some(align_audio.clone()));
+            assert_eq!(s.media(Page::Transcript).get_untracked(), Some(audio.clone()));
+            s.tab.set(0);
+
+            // 在录音转写页完成识别后，字幕页自动同步排版结果、词级时间戳、波形与原始句段。
+            let cue = Cue {
+                start: 0,
+                end: 1800,
+                text: "大家好欢迎使用说吧".into(),
+                speaker: Some("1".into()),
+            };
+            let words = vec![
+                Cue {
+                    start: 0,
+                    end: 600,
+                    text: "大家好".into(),
+                    speaker: None,
+                },
+                Cue {
+                    start: 600,
+                    end: 1800,
+                    text: "欢迎使用说吧".into(),
+                    speaker: None,
+                },
+            ];
+            s.file_source.replace(Some(audio.clone()));
+            s.file_job_tab.replace(0);
+            s.file_busy.set(Some(Page::Transcript));
+            s.receive_file_event(Page::Transcript, Update::Sentence(cue.clone(), words.clone()));
+            s.receive_file_event(Page::Transcript, Update::FileWaveform(vec![0.2, 0.8], 1800));
+            s.receive_file_event(
+                Page::Transcript,
+                Update::RawFileFinals(vec![(cue.clone(), words.clone())]),
+            );
+            s.receive_file_event(
+                Page::Transcript,
+                Update::Complete(Ok(cue.text.clone())),
+            );
+
+            assert!(!s.captions.track.with_untracked(Vec::is_empty));
+            assert_eq!(
+                s.captions.recording.with_untracked(|r| r.file.clone()),
+                Some(audio)
+            );
+            assert_eq!(
+                s.captions.recording.with_untracked(|r| r.raw_file_finals.len()),
+                1
+            );
+            assert_eq!(s.captions.recording.with_untracked(|r| r.duration), 1800);
+            assert!(
+                s.captions
+                    .recording
+                    .with_untracked(|r| r.words.iter().any(|w| !w.is_empty()))
+            );
+
+            // 验证 show_error 与智能处理失败恢复提示的持久错误态与动作绑定。
+            s.show_error("悬浮球错误详情");
+            assert_eq!(
+                s.toast_tone.get_untracked(),
+                Some(("悬浮球错误详情".into(), ToastTone::Err))
+            );
+            s.show_smart_polish_fallback_toast(
+                "智能处理失败，已注入原文：超时".into(),
+                "原始听写文本".into(),
+                true,
+            );
+            assert_eq!(
+                s.toast_tone.get_untracked(),
+                Some(("智能处理失败，已注入原文：超时".into(), ToastTone::Err))
+            );
+            assert_eq!(
+                s.toast_action
+                    .with(|a| a.as_ref().map(|(m, lbl, _)| (m.clone(), lbl.clone()))),
+                Some((
+                    "智能处理失败，已注入原文：超时".into(),
+                    "查看历史".into()
+                ))
+            );
+
+            FINISHED.store(true, Ordering::Release);
+            view()
+        }
+        let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, size(px(1060.), px(720.)));
+        core.mount_root(&nsh_core::element::Root::new::<SharedFileProbe>(|| ()));
+        core.commit().expect("跨页文件共享与错误恢复验证");
+        assert!(FINISHED.load(Ordering::Acquire));
     }
 }

@@ -3,6 +3,22 @@ use super::*;
 use auto_launch::{AutoLaunch, AutoLaunchBuilder};
 
 const AUTOSTART: &str = "--autostarted";
+const DEBUG_AUTOSTART_NOTICE: &str = "开发构建不会写入系统登录项，请使用正式安装包测试开机自启。";
+
+fn apply_autostart(
+    debug_build: bool,
+    next: bool,
+    write: impl FnOnce(bool) -> Result<bool, String>,
+) -> Result<bool, String> {
+    if debug_build {
+        return Err(DEBUG_AUTOSTART_NOTICE.to_owned());
+    }
+    let actual = write(next)?;
+    if actual != next {
+        return Err("系统未应用更改，请检查登录项权限".to_owned());
+    }
+    Ok(actual)
+}
 
 fn hidden(tray: bool, login: bool, silent: bool) -> bool {
     tray || login && silent
@@ -71,43 +87,46 @@ pub fn panel(s: Studio, pro: bool) -> View {
                 .pt(px(if pro { 5. } else { 26. }))
                 .pb(px(10.)),
         )
-        .child(
-            row(
+        .child(row_hint(
+            label,
+            "登录系统后自动运行本程序。",
+            switch(
                 label,
-                switch(
-                    label,
-                    move || enabled.get(),
-                    move || {
-                        if s.preview {
-                            return;
-                        }
-                        let next = !enabled.get_untracked();
-                        let result = launcher().and_then(|app| {
-                            let write = if next { app.enable() } else { app.disable() };
+                move || enabled.get(),
+                move || {
+                    if s.preview {
+                        return;
+                    }
+                    let next = !enabled.get_untracked();
+                    let debug_build = cfg!(all(debug_assertions, not(test)));
+                    let result = apply_autostart(debug_build, next, |target| {
+                        launcher().and_then(|app| {
+                            let write = if target { app.enable() } else { app.disable() };
                             let actual = app.is_enabled().map_err(|e| e.to_string())?;
                             enabled.set(actual);
                             write.map_err(|e| e.to_string())?;
-                            if actual != next {
-                                return Err("系统未应用更改，请检查登录项权限".to_owned());
-                            }
-                            Ok(())
-                        });
-                        error.set(match result {
-                            Ok(()) => String::new(),
-                            Err(e) => format!("保存启动设置失败：{e}"),
+                            Ok(actual)
                         })
-                    },
-                ),
-            )
-            .tooltip(tip("登录系统后自动运行本程序。")),
-        )
+                    });
+                    error.set(match result {
+                        Ok(actual) => {
+                            enabled.set(actual);
+                            String::new()
+                        }
+                        Err(e) if debug_build => e,
+                        Err(e) => format!("保存启动设置失败：{e}"),
+                    })
+                },
+            ),
+        ))
         .child(dynamic(move || {
             let on = enabled.get();
             if !pro && !on {
                 return view();
             }
-            row(
+            row_hint(
                 silent,
+                "仅开机自启时生效：启动后不弹出窗口，直接驻留托盘。",
                 switch(
                     silent,
                     move || s.prefs.with(|p| p.silent_start),
@@ -116,7 +135,6 @@ pub fn panel(s: Studio, pro: bool) -> View {
                 .disabled(!on),
             )
             .opacity(if on { 1_f32 } else { 0.6 })
-            .tooltip(tip("仅开机自启时生效：启动后不弹出窗口，直接驻留托盘。"))
         }))
         .child(dynamic(move || {
             if error.get().is_empty() {
@@ -135,5 +153,20 @@ mod tests {
         assert!(!hidden(false, true, false));
         assert!(hidden(false, true, true));
         assert!(hidden(true, false, false));
+    }
+
+    #[test]
+    fn debug_build_skips_os_autostart_writes() {
+        let mut called = false;
+        let err = apply_autostart(true, true, |_| {
+            called = true;
+            Ok(true)
+        })
+        .unwrap_err();
+        assert!(!called);
+        assert_eq!(err, DEBUG_AUTOSTART_NOTICE);
+
+        assert_eq!(apply_autostart(false, true, |target| Ok(target)), Ok(true));
+        assert!(apply_autostart(false, true, |_| Ok(false)).is_err());
     }
 }

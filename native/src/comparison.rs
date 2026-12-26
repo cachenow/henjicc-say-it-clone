@@ -318,14 +318,22 @@ pub fn panel(s: Studio) -> View {
                                             t.surface_bg()
                                         }
                                     })
-                                    .on_file_drag_enter(move |_: &FileDragEvent| {
-                                        if !untracked(disabled) {
+                                    .on_file_drag_enter(move |e: &FileDragEvent| {
+                                        if !untracked(disabled)
+                                            && !crate::workspace::has_sayit_uri(&e.uris)
+                                        {
                                             drag_over.set(true);
                                         }
                                     })
                                     .on_file_drag_leave(move || drag_over.set(false))
                                     .on_file_drop(move |e: &FileDropEvent| {
                                         drag_over.set(false);
+                                        let sayit_paths =
+                                            crate::workspace::collect_sayit_paths(&e.uris);
+                                        if !sayit_paths.is_empty() {
+                                            crate::workspace::enqueue_sayit_drop(s, sayit_paths);
+                                            return;
+                                        }
                                         if untracked(disabled) {
                                             return;
                                         }

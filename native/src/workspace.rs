@@ -4,6 +4,94 @@ use application::Export;
 use nsh_core::LiveRegion;
 use panels::{controls, primary, tabs};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WindowDrop {
+    Sayit(Vec<std::path::PathBuf>),
+    Media(Page, std::path::PathBuf),
+    Captions(std::path::PathBuf),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropHint {
+    Sayit,
+    Media(Page),
+    Captions,
+}
+
+impl WindowDrop {
+    fn hint(&self) -> DropHint {
+        match self {
+            Self::Sayit(_) => DropHint::Sayit,
+            Self::Media(page, _) => DropHint::Media(*page),
+            Self::Captions(_) => DropHint::Captions,
+        }
+    }
+}
+
+fn has_ext(path: &std::path::Path, allowed: &[&str]) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| allowed.iter().any(|a| ext.eq_ignore_ascii_case(a)))
+}
+
+pub(crate) fn has_sayit_uri(uris: &[String]) -> bool {
+    uris.iter()
+        .any(|u| u.to_ascii_lowercase().ends_with(".sayit"))
+}
+
+pub(crate) fn collect_sayit_paths(uris: &[String]) -> Vec<std::path::PathBuf> {
+    uris.iter()
+        .filter_map(|u| nsh_core::access::file_url_path(u))
+        .filter(|p| has_ext(p, &["sayit"]))
+        .collect()
+}
+
+pub(crate) fn enqueue_sayit_drop(s: Studio, sayit_paths: Vec<std::path::PathBuf>) {
+    if sayit_paths.is_empty() {
+        return;
+    }
+    if s.busy.get_untracked().is_some() || s.file_busy.get_untracked().is_some() {
+        s.message.set("请先结束当前任务后再安装 .sayit 包".into());
+        return;
+    }
+    s.plugins.enqueue_inspect(s, sayit_paths);
+}
+
+fn classify_window_drop(
+    page: Page,
+    tab: usize,
+    paths: Vec<std::path::PathBuf>,
+) -> Option<WindowDrop> {
+    let sayit: Vec<std::path::PathBuf> = paths
+        .iter()
+        .filter(|p| has_ext(p, &["sayit"]))
+        .cloned()
+        .collect();
+    if !sayit.is_empty() {
+        return Some(WindowDrop::Sayit(sayit));
+    }
+    let path = paths.into_iter().next()?;
+    match page {
+        Transcript if crate::engine::cloud::is_supported_media_extension(&path) => {
+            Some(WindowDrop::Media(Transcript, path))
+        }
+        Captions if has_ext(&path, &["srt", "vtt"]) => Some(WindowDrop::Captions(path)),
+        Captions if crate::engine::cloud::is_supported_media_extension(&path) => {
+            Some(WindowDrop::Media(Captions, path))
+        }
+        Models if tab == 3 && crate::engine::cloud::is_supported_media_extension(&path) => {
+            Some(WindowDrop::Media(Models, path))
+        }
+        _ => None,
+    }
+}
+
+fn drag_paths(uris: &[String]) -> Vec<std::path::PathBuf> {
+    uris.iter()
+        .map(|u| nsh_core::access::file_url_path(u).unwrap_or_else(|| std::path::PathBuf::from(u)))
+        .collect()
+}
+
 fn navigation_motion(
     (last_mode, last_page, _): (Layout, Page, bool),
     (mode, page, detail): (Layout, Page, bool),
@@ -50,7 +138,7 @@ pub fn workspace(s: Studio) -> View {
             .with_untracked(|p| p.split_width.unwrap_or(420) as f32),
     );
     let short = computed(move || s.width.get() < 820.);
-    let drag_sayit = signal(false);
+    let drag_hint = signal(None::<DropHint>);
     let settings_btn_ref = element_ref();
     // 自动 3 秒消退普通提示，报错保留至手动关闭（对齐 ui/src/components/ui/Toast.tsx）。
     let toast_gen = stored(0u64);
@@ -119,32 +207,71 @@ pub fn workspace(s: Studio) -> View {
             }
         })
         .on_file_drag_enter(move |e: &FileDragEvent| {
-            let has_sayit = e.uris.iter().any(|u| u.to_ascii_lowercase().ends_with(".sayit"));
-            if has_sayit {
-                drag_sayit.set(true);
-            }
+            let paths = drag_paths(&e.uris);
+            let hint = classify_window_drop(
+                s.page.get_untracked(),
+                s.tab.get_untracked(),
+                paths,
+            )
+            .map(|d| d.hint())
+            .filter(|hint| {
+                matches!(hint, DropHint::Sayit)
+                    || (s.modal.get_untracked().is_none()
+                        && !(*hint == DropHint::Media(Models) && s.busy.get_untracked().is_some()))
+            });
+            drag_hint.set(hint);
         })
-        .on_file_drag_leave(move || drag_sayit.set(false))
+        .on_file_drag_leave(move || drag_hint.set(None))
         .on_file_drop(move |e: &FileDropEvent| {
-            let sayit_paths: Vec<std::path::PathBuf> = e
+            drag_hint.set(None);
+            let paths: Vec<std::path::PathBuf> = e
                 .uris
                 .iter()
                 .filter_map(|u| nsh_core::access::file_url_path(u))
-                .filter(|p| {
-                    p.extension()
-                        .and_then(|ext| ext.to_str())
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("sayit"))
-                })
                 .collect();
-            drag_sayit.set(false);
-            if sayit_paths.is_empty() {
-                return;
+            match classify_window_drop(s.page.get_untracked(), s.tab.get_untracked(), paths) {
+                Some(WindowDrop::Sayit(sayit_paths)) => enqueue_sayit_drop(s, sayit_paths),
+                Some(WindowDrop::Captions(path)) => {
+                    if s.modal.get_untracked().is_some() {
+                        return;
+                    }
+                    if s.layout.get_untracked() != Layout::Pro
+                        && s.tab.get_untracked() != 2
+                        && s.busy.get_untracked().is_none()
+                    {
+                        select_tab(s, 2);
+                    }
+                    s.open_captions(path);
+                }
+                Some(WindowDrop::Media(Models, path)) => {
+                    if s.modal.get_untracked().is_some() || s.busy.get_untracked().is_some() {
+                        return;
+                    }
+                    if !s.prefs.with_untracked(|p| p.comparison.upload) {
+                        s.prefs.update(|p| p.comparison.upload = true);
+                    }
+                    s.select_media(Models, path);
+                }
+                Some(WindowDrop::Media(page, path)) => {
+                    if s.modal.get_untracked().is_some() {
+                        return;
+                    }
+                    if page == Transcript
+                        && s.tab.get_untracked() == 1
+                        && s.busy.get_untracked().is_none()
+                        && s.meeting_state.get_untracked().is_none()
+                    {
+                        select_tab(s, 0);
+                    } else if page == Captions
+                        && !matches!(s.tab.get_untracked(), 0 | 7)
+                        && s.busy.get_untracked().is_none()
+                    {
+                        select_tab(s, 0);
+                    }
+                    s.select_media(page, path);
+                }
+                None => {}
             }
-            if s.busy.get_untracked().is_some() || s.file_busy.get_untracked().is_some() {
-                s.message.set("请先结束当前任务后再安装 .sayit 包".into());
-                return;
-            }
-            s.plugins.enqueue_inspect(s, sayit_paths);
         })
         .child(dynamic(move || {
             crate::i18n::set_active(locale.get());
@@ -510,11 +637,38 @@ pub fn workspace(s: Studio) -> View {
         .child(toast_host(s))
         .child(update_floating_card(s))
         .child(when(
-            move || drag_sayit.get(),
+            move || drag_hint.get().is_some(),
             move || {
                 crate::i18n::set_active(locale.get());
                 let t = Theme::resolve_with_glass(palette.get(), dark(), s.prefs.with(|p| p.orb.glass_enabled));
                 nsh_core::element::provide_context(t);
+                let (art, heading_text, sub_text) = match drag_hint.get_untracked().unwrap_or(DropHint::Sayit) {
+                    DropHint::Sayit => (
+                        crate::plugins::ICON,
+                        "松开以安装说吧插件",
+                        "支持 .sayit 插件包和模型包",
+                    ),
+                    DropHint::Captions => (
+                        panels::UPLOAD,
+                        "松开以导入字幕文件",
+                        "支持 SRT、VTT 字幕文件",
+                    ),
+                    DropHint::Media(Transcript) => (
+                        panels::UPLOAD,
+                        "松开以导入音视频文件",
+                        "用于文件转写",
+                    ),
+                    DropHint::Media(Captions) => (
+                        panels::UPLOAD,
+                        "松开以导入音视频文件",
+                        "用于生成字幕",
+                    ),
+                    DropHint::Media(_) => (
+                        panels::UPLOAD,
+                        "松开以导入对比音频",
+                        "用于模型对比识别",
+                    ),
+                };
                 overlay()
                     .absolute()
                     .inset(px(0.))
@@ -535,12 +689,12 @@ pub fn workspace(s: Studio) -> View {
                             .items_center()
                             .justify_center()
                             .gap(px(8.))
-                            .child(glyph(crate::plugins::ICON, t.accent, 28.))
+                            .child(glyph(art, t.accent, 28.))
                             .child(
-                                line("松开以安装说吧插件", 15., t.fg)
+                                line(heading_text, 15., t.fg)
                                     .font_weight(FontWeight::SEMIBOLD),
                             )
-                            .child(line("支持 .sayit 插件包和模型包", 12.5, t.subtle)),
+                            .child(line(sub_text, 12.5, t.subtle)),
                     )
             },
         ))
@@ -1250,6 +1404,18 @@ fn clamp_width(left: f32, width: f32) -> f32 {
     left.round().clamp(340., (width - 381.).max(340.))
 }
 
+fn divider_accessibility_value(left: f32, width: f32) -> nsh_core::AccessibilityValue {
+    let min = 340f32;
+    let max = (width - 381.).max(min);
+    let now = left.round().clamp(min, max);
+    nsh_core::AccessibilityValue {
+        min: Some(min),
+        max: Some(max),
+        now: Some(now),
+        text: Some(format!("{}px", now as i32).into()),
+    }
+}
+
 fn divider(s: Studio, split: Signal<f32>) -> View {
     let t = theme();
     let origin = stored(0.);
@@ -1281,6 +1447,29 @@ fn divider(s: Studio, split: Signal<f32>) -> View {
         .items_center()
         .cursor(Cursor::ColResize)
         .focusable(true)
+        .accessible(true)
+        // nsh-core 0.9 无 Separator 角色，按 nsh-base ResizeHandle 约定使用 Adjustable + 水平方向 + RangeValue 语义。
+        .role(AccessibilityRole::Adjustable)
+        .accessibility_orientation(Some(nsh_core::geometry::Axis::Horizontal))
+        .accessibility_value(move || Some(divider_accessibility_value(split.get(), s.width.get())))
+        .accessibility_actions(vec![
+            nsh_core::AccessibilityActionDef {
+                name: "increment".into(),
+                label: None,
+            },
+            nsh_core::AccessibilityActionDef {
+                name: "decrement".into(),
+                label: None,
+            },
+        ])
+        .on_accessibility_action(move |action: &str| {
+            let current = clamp_width(split.get_untracked(), s.width.get_untracked());
+            match action {
+                "increment" => set(current + 16.),
+                "decrement" => set(current - 16.),
+                _ => {}
+            }
+        })
         .label(crate::i18n::t("调整左右栏宽度").into_owned())
         .tooltip(tip("拖动调宽，双击恢复默认"))
         .claim_touches(TouchClaim::on_move())
@@ -3186,12 +3375,62 @@ fn document_editor(s: Studio, page: Page, inline: bool) -> View {
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_width, navigation_motion, Layout, Page, SlideMotion};
+    use super::{
+        Layout, Page, SlideMotion, WindowDrop, clamp_width, classify_window_drop,
+        divider_accessibility_value, navigation_motion,
+    };
+    use std::path::PathBuf;
+
     #[test]
     fn split_reserves_both_panes_at_the_desktop_breakpoint() {
         assert_eq!(clamp_width(420., 720.), 340.);
         assert_eq!(clamp_width(780., 1060.), 679.);
         assert_eq!(clamp_width(215., 1060.), 340.);
+    }
+
+    #[test]
+    fn divider_accessibility_value_reports_clamped_split_range() {
+        let v = divider_accessibility_value(420., 1060.);
+        assert_eq!(v.min, Some(340.));
+        assert_eq!(v.max, Some(679.));
+        assert_eq!(v.now, Some(420.));
+        assert_eq!(v.text.as_deref(), Some("420px"));
+
+        let narrow = divider_accessibility_value(500., 700.);
+        assert_eq!(narrow.min, Some(340.));
+        assert_eq!(narrow.max, Some(340.));
+        assert_eq!(narrow.now, Some(340.));
+    }
+
+    #[test]
+    fn window_drop_routes_sayit_media_subtitles_and_compare_tab() {
+        let sayit = PathBuf::from("plugin.sayit");
+        let audio = PathBuf::from("sample.mp3");
+        let srt = PathBuf::from("clip.srt");
+        let txt = PathBuf::from("notes.txt");
+
+        assert_eq!(
+            classify_window_drop(Page::Settings, 0, vec![audio.clone(), sayit.clone()]),
+            Some(WindowDrop::Sayit(vec![sayit]))
+        );
+        assert_eq!(
+            classify_window_drop(Page::Transcript, 0, vec![audio.clone()]),
+            Some(WindowDrop::Media(Page::Transcript, audio.clone()))
+        );
+        assert_eq!(
+            classify_window_drop(Page::Captions, 0, vec![audio.clone()]),
+            Some(WindowDrop::Media(Page::Captions, audio.clone()))
+        );
+        assert_eq!(
+            classify_window_drop(Page::Captions, 0, vec![srt.clone()]),
+            Some(WindowDrop::Captions(srt))
+        );
+        assert_eq!(
+            classify_window_drop(Page::Models, 3, vec![audio.clone()]),
+            Some(WindowDrop::Media(Page::Models, audio.clone()))
+        );
+        assert_eq!(classify_window_drop(Page::Models, 0, vec![audio.clone()]), None);
+        assert_eq!(classify_window_drop(Page::Transcript, 0, vec![txt]), None);
     }
 
     #[test]

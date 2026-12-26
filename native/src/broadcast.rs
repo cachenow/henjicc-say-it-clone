@@ -108,10 +108,10 @@ pub(super) fn style(p: &CaptionStyle) -> ObsOverlayStyle {
         rounded: p.radius as u32,
         motion_enabled: p.motion,
         motion_duration_ms: p.motion_ms as u32,
-        motion_easing: curves[p.motion_curve].into(),
+        motion_easing: curves[p.motion_curve.min(curves.len() - 1)].into(),
         fade_enabled: p.fade,
         fade_duration_ms: p.fade_ms as u32,
-        fade_easing: curves[p.fade_curve].into(),
+        fade_easing: curves[p.fade_curve.min(curves.len() - 1)].into(),
         translation_enabled: p.translate,
         translation_layout: if p.translation_only {
             "translationOnly"
@@ -145,7 +145,6 @@ pub struct Output {
     connected: Signal<bool>,
     pub audio_connected: Signal<bool>,
     pub audio: Stored<Option<engine::interpreting::Bus>>,
-    confirm: Signal<Option<bool>>,
 }
 impl Output {
     pub fn new(settings: Settings, preview: bool) -> Self {
@@ -169,7 +168,6 @@ impl Output {
             connected: signal(false),
             audio_connected: signal(false),
             audio: stored(None),
-            confirm: signal(None),
         }
     }
     fn prepare(self, s: Studio) -> Result<(), String> {
@@ -192,7 +190,6 @@ impl Output {
     }
     fn invalidate(self) {
         self.scenes.set(vec![]);
-        self.confirm.set(None);
         self.error.set(String::new());
     }
     pub fn audio_url(self, s: Studio) -> String {
@@ -684,9 +681,6 @@ impl Output {
             self.error.set("偏好不可保存，无法更改 OBS 配置。".into());
             return;
         }
-        if action != Action::Resize {
-            self.confirm.set(None)
-        }
         let mut next = s.prefs.with_untracked(|p| p.broadcast.clone());
         if action != Action::Resize
             && let Err(err) = endpoint(
@@ -836,10 +830,6 @@ pub fn audio_height(s: Studio) -> f32 {
         0.
     } else {
         44.
-    }) + (if o.confirm.get() == Some(true) {
-        44.
-    } else {
-        0.
     }) + (if o.error.with(String::is_empty) && o.service_error.with(String::is_empty) {
         0.
     } else {
@@ -1007,15 +997,6 @@ fn browser(s: Studio, audio: bool) -> View {
         .when(audio,|v|v.child(row("连接状态",dynamic(move||button(if o.scenes.with(Vec::is_empty){"连接 OBS"}else{"重新连接"},false,move||o.send(s,Action::Connect,true)).disabled(o.busy).h(px(28.)).border_1().border_color(rgb(theme().edge))))))
         .child(when(move||!audio||o.scenes.with(|v|!v.is_empty()),move||picker::dropdown(s,picker::Picker::ObsScene)))
         .when(!audio,|v|v.child(row("字幕源",source_actions(s,false))))
-        .child(when(
-            move || o.confirm.get()==Some(audio),
-            move || {
-                row(
-                    if audio{"将从 OBS 移除测试版译音源"}else{"将从 OBS 移除测试版字幕源"},
-                    button("取消", false, move || o.confirm.set(None)),
-                )
-            },
-        ))
         .child(when(move||!o.service_error.with(String::is_empty)||!o.error.with(String::is_empty),move||{
             text(move || {
                 [o.service_error.get(), o.error.get()]
@@ -1100,5 +1081,10 @@ mod tests {
         assert_eq!(single.translation_layout, "translationOnly");
         assert!(dimensions([1920, 1080], &pair).1 > dimensions([1920, 1080], &single).1);
         assert_eq!(single.background_color, "rgba(5, 7, 10, 0.72)");
+        p.motion_curve = 99;
+        p.fade_curve = 99;
+        let clamped = style(&p);
+        assert_eq!(clamped.motion_easing, "ease-in");
+        assert_eq!(clamped.fade_easing, "ease-in");
     }
 }

@@ -229,7 +229,7 @@ fn fallback_to_clipboard(job: &Job, delivered: &str, inject_error: &str) -> Resu
     if job.cancel.load(Ordering::Acquire) {
         return Err("已取消处理".into());
     }
-    let reason = if !macos_native::accessibility_granted() {
+    let reason = if !crate::onboarding::mac_perm::accessibility_granted() {
         "缺少辅助功能权限，已复制请粘贴"
     } else {
         inject_error

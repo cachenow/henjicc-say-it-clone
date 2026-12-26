@@ -5528,12 +5528,19 @@ pub(crate) fn context_debug_window(s: Studio) -> AnyElement {
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
                 crate::context::set_context_debug_hotkey_tx(Some(tx));
                 #[cfg(target_os = "macos")]
-                if let Err(err) = desk::register_global_shortcut("ctrl+shift+f8", move || {
-                    if !s.exiting.get() && s.recording_key.get_untracked().is_none() {
-                        let _ = crate::context::try_trigger_context_debug_hotkey();
-                    }
-                }) {
-                    cap_error.set(format!("快捷键抓拍注册失败：{err}"));
+                {
+                    let reg = desk::register_global_shortcut("ctrl+shift+f8", move || {
+                        if !s.exiting.get() && s.recording_key.get_untracked().is_none() {
+                            let _ = crate::context::try_trigger_context_debug_hotkey();
+                        }
+                    });
+                    spawn(async move {
+                        if !reg.await && cap_hotkey.try_get() == Some(true) {
+                            let _ = cap_error.try_set(
+                                "快捷键抓拍注册失败（可能被系统或其他应用占用）".into(),
+                            );
+                        }
+                    });
                 }
                 spawn(async move {
                     while rx.recv().await.is_some() {

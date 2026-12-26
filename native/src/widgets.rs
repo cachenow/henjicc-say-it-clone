@@ -897,7 +897,7 @@ fn copy_action(
         }))
 }
 
-pub fn row(label: &str, control: impl IntoElement) -> View {
+fn row_with_label(label: &str, label_el: impl IntoElement, control: impl IntoElement) -> View {
     let t = theme();
     let row = view()
         .flex_row()
@@ -912,11 +912,45 @@ pub fn row(label: &str, control: impl IntoElement) -> View {
         .transition_colors()
         .duration(duration(FAST))
         .hover(move |v| v.bg(rgb(t.row_hover)))
-        .child(line(label, 13.5, t.fg).min_w(px(0.)))
+        .child(label_el)
         .child(control);
     #[cfg(any(windows, target_os = "macos"))]
     let row = crate::search::mark(row, label);
     row
+}
+
+fn hint_label(label: &str, desc: Option<String>, tooltip: impl IntoTooltip) -> View {
+    let t = theme();
+    view()
+        .flex_row()
+        .items_center()
+        .min_w(px(0.))
+        .rounded(px(4.))
+        .focusable(true)
+        .accessible(true)
+        .label(crate::i18n::t(label).into_owned())
+        .when_some(desc, |v, d| v.accessibility_description(d))
+        .focus_visible(move |v| {
+            v.outline(px(1.5))
+                .outline_color(rgb(t.accent))
+                .outline_offset(px(1.))
+        })
+        .tooltip(tooltip)
+        .child(line(label, 13.5, t.fg).min_w(px(0.)))
+}
+
+pub fn row(label: &str, control: impl IntoElement) -> View {
+    row_with_label(label, line(label, 13.5, theme().fg).min_w(px(0.)), control)
+}
+
+pub fn row_hint(label: &str, hint: impl Into<String>, control: impl IntoElement) -> View {
+    let hint = hint.into();
+    let desc = crate::i18n::t(&hint).into_owned();
+    row_with_label(label, hint_label(label, Some(desc), tip(hint)), control)
+}
+
+pub fn row_tooltip(label: &str, tooltip: impl IntoTooltip, control: impl IntoElement) -> View {
+    row_with_label(label, hint_label(label, None, tooltip), control)
 }
 pub fn value(label: &str, chevron: &str, f: impl Fn() + 'static) -> View {
     let t = theme();
@@ -990,6 +1024,14 @@ pub fn toggle(
     flip: impl Fn() + 'static,
 ) -> View {
     row(label, switch(label, checked, flip))
+}
+pub fn toggle_hint(
+    label: &'static str,
+    hint: impl Into<String>,
+    checked: impl Fn() -> bool + 'static,
+    flip: impl Fn() + 'static,
+) -> View {
+    row_hint(label, hint, switch(label, checked, flip))
 }
 pub fn switch(
     label: &str,
@@ -1662,25 +1704,6 @@ pub fn scroll_fade_at(
     let below =
         computed(move || height.get() > 0. && offset.get() + height.get() < extent.get() - 4.);
     let hover = signal(false);
-    let bob = animated_value(0.);
-    effect(move || {
-        if !below.get() || reduce_motion() || hover.get() {
-            return;
-        }
-        #[cfg(windows)]
-        if _preview && let Some(frame) = crate::screenshot::frame() {
-            bob.set(frame);
-            return;
-        }
-        let cycle = Animation::timing(
-            &bob,
-            100.,
-            Timing::new(2400., Easing::Linear).frame_rate(30.),
-        )
-        .looped(None);
-        let _ = cycle.start();
-        cleanup(move || cycle.stop())
-    });
     let more = move || {
         let viewport = height.get_untracked();
         let y = (offset.get_untracked() + (viewport * 0.55).round().max(160.))
@@ -1767,13 +1790,6 @@ pub fn scroll_fade_at(
                         0.72
                     }
                 })
-                .child(
-                    view()
-                        .bind_translate_y(&bob.interpolate(
-                            &[0., 12.5, 25., 37.5, 50., 62.5, 75., 87.5, 100.],
-                            &[0., 0.32, 1.25, 2.18, 2.5, 2.18, 1.25, 0.32, 0.],
-                        ))
-                        .child(glyph(DOWN, t.subtle, 15.)),
-                ),
+                .child(glyph(DOWN, t.subtle, 15.)),
         )
 }

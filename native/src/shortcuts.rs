@@ -1834,6 +1834,151 @@ fn start_win_hotkey_task(s: Studio) {
     });
 }
 
+#[cfg(windows)]
+fn apply_windows_hotkeys(
+    dictation_keys: &Shortcuts,
+    assistant_keys: &[String; 3],
+    assistant_holds: [bool; 3],
+    subtitle: &str,
+    profile_list: &[Profile],
+) -> std::collections::BTreeMap<String, String> {
+    let mut reg_errors = std::collections::BTreeMap::new();
+    let mut dict_bindings = Vec::new();
+    let mut dict_canon_keys = Vec::new();
+
+    for entry in &dictation_keys.0 {
+        if entry.key.trim().is_empty() {
+            continue;
+        }
+        let Ok(parsed) = parse_shortcut(&entry.key, Os::Windows) else {
+            continue;
+        };
+        let canon = parsed.canonical(Os::Windows).unwrap_or_default();
+        if let Err(err) = crate::win_hotkey::check_binding(parsed.vk, "语音输入快捷键") {
+            if !canon.is_empty() {
+                reg_errors.insert(canon, err);
+            }
+            continue;
+        }
+        if dict_bindings.len() >= crate::win_hotkey::MAX_DICTATION_BINDINGS {
+            if !canon.is_empty() {
+                reg_errors.insert(
+                    canon,
+                    format!(
+                        "语音输入快捷键不能超过 {} 个",
+                        crate::win_hotkey::MAX_DICTATION_BINDINGS
+                    ),
+                );
+            }
+            continue;
+        }
+        dict_bindings.push(crate::win_hotkey::HotkeyBinding {
+            vk: parsed.vk,
+            mods: parsed.mods,
+            profile_id: None,
+            press_hold_mode: entry.hold,
+        });
+        if !canon.is_empty() {
+            dict_canon_keys.push(canon);
+        }
+    }
+
+    for prof in profile_list {
+        if !prof.enabled || prof.shortcut_key.trim().is_empty() {
+            continue;
+        }
+        let Ok(parsed) = parse_shortcut(&prof.shortcut_key, Os::Windows) else {
+            continue;
+        };
+        if dict_bindings.iter().any(|b| {
+            b.vk == parsed.vk && b.mods == parsed.mods && b.press_hold_mode == prof.shortcut_hold
+        }) {
+            continue;
+        }
+        let canon = parsed.canonical(Os::Windows).unwrap_or_default();
+        if let Err(err) = crate::win_hotkey::check_binding(parsed.vk, "语音输入快捷键") {
+            if !canon.is_empty() {
+                reg_errors.insert(canon, err);
+            }
+            continue;
+        }
+        if dict_bindings.len() >= crate::win_hotkey::MAX_DICTATION_BINDINGS {
+            if !canon.is_empty() {
+                reg_errors.insert(
+                    canon,
+                    format!(
+                        "语音输入快捷键不能超过 {} 个",
+                        crate::win_hotkey::MAX_DICTATION_BINDINGS
+                    ),
+                );
+            }
+            continue;
+        }
+        dict_bindings.push(crate::win_hotkey::HotkeyBinding {
+            vk: parsed.vk,
+            mods: parsed.mods,
+            profile_id: Some(prof.id.clone()),
+            press_hold_mode: prof.shortcut_hold,
+        });
+        if !canon.is_empty() {
+            dict_canon_keys.push(canon);
+        }
+    }
+
+    if let Err(err) = crate::win_hotkey::set_hotkeys(&dict_bindings) {
+        for canon in dict_canon_keys {
+            reg_errors.insert(canon, err.clone());
+        }
+    }
+
+    if !subtitle.trim().is_empty()
+        && let Ok(parsed) = parse_shortcut(subtitle, Os::Windows)
+    {
+        if let Err(err) = crate::win_hotkey::set_subtitle_hotkey(parsed.vk, parsed.mods)
+            && let Some(canon) = parsed.canonical(Os::Windows)
+        {
+            reg_errors.insert(canon, err);
+        }
+    } else {
+        crate::win_hotkey::clear_subtitle_hotkey();
+    }
+
+    let mut assistant_bindings = Vec::new();
+    let mut assistant_canon_keys = Vec::new();
+    for (slot, raw) in assistant_keys.iter().enumerate() {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let Ok(parsed) = parse_shortcut(raw, Os::Windows) else {
+            continue;
+        };
+        let canon = parsed.canonical(Os::Windows).unwrap_or_default();
+        if let Err(err) = crate::win_hotkey::check_binding(parsed.vk, "智能助手快捷键") {
+            if !canon.is_empty() {
+                reg_errors.insert(canon, err);
+            }
+            continue;
+        }
+        assistant_bindings.push(crate::win_hotkey::AssistantHotkeyBinding {
+            slot,
+            vk: parsed.vk,
+            mods: parsed.mods,
+            press_hold_mode: assistant_holds[slot],
+        });
+        if !canon.is_empty() {
+            assistant_canon_keys.push(canon);
+        }
+    }
+
+    if let Err(err) = crate::win_hotkey::set_assistant_hotkeys(&assistant_bindings) {
+        for canon in assistant_canon_keys {
+            reg_errors.insert(canon, err.clone());
+        }
+    }
+
+    reg_errors
+}
+
 pub fn bind(s: Studio, global: bool) {
     if s.preview {
         return;
@@ -1860,7 +2005,9 @@ pub fn bind(s: Studio, global: bool) {
         let caption = computed(move || s.prefs.with(|p| p.caption_key.clone()));
         let profiles = computed(move || s.prefs.with(|p| p.profiles.clone()));
         let setup_pending = computed(move || s.prefs.with(|p| p.needs_setup));
+        let prev_reg_err = stored(Option::<String>::None);
         effect(move || {
+            let _ = s.recheck.get();
             let onboarding_open = s.modal.get() == Some(crate::onboarding::DIALOG);
             let dictation_keys = keys.get();
             let (assistant_keys, assistant_holds) = assistants.get();
@@ -1869,7 +2016,8 @@ pub fn bind(s: Studio, global: bool) {
             if setup_pending.get() || onboarding_open {
                 let _ = crate::win_hotkey::set_hotkeys(&[]);
                 crate::win_hotkey::clear_subtitle_hotkey();
-                crate::win_hotkey::set_assistant_hotkeys(&[]);
+                let _ = crate::win_hotkey::set_assistant_hotkeys(&[]);
+                s.shortcut_reg_errors.set(Default::default());
                 return;
             }
             if let Err(e) = validate_hotkeys_with_holds(
@@ -1883,67 +2031,22 @@ pub fn bind(s: Studio, global: bool) {
                 s.message.set(e);
                 return;
             }
-            let mut dict_bindings = Vec::new();
-            for entry in &dictation_keys.0 {
-                if entry.key.trim().is_empty() {
-                    continue;
-                }
-                if let Ok(parsed) = parse_shortcut(&entry.key, Os::Windows)
-                    && dict_bindings.len() < crate::win_hotkey::MAX_DICTATION_BINDINGS
-                {
-                    dict_bindings.push(crate::win_hotkey::HotkeyBinding {
-                        vk: parsed.vk,
-                        mods: parsed.mods,
-                        profile_id: None,
-                        press_hold_mode: entry.hold,
-                    });
-                }
-            }
-            for prof in &profile_list {
-                if !prof.enabled || prof.shortcut_key.trim().is_empty() {
-                    continue;
-                }
-                if let Ok(parsed) = parse_shortcut(&prof.shortcut_key, Os::Windows)
-                    && dict_bindings.len() < crate::win_hotkey::MAX_DICTATION_BINDINGS
-                    && !dict_bindings.iter().any(|b| {
-                        b.vk == parsed.vk
-                            && b.mods == parsed.mods
-                            && b.press_hold_mode == prof.shortcut_hold
-                    })
-                {
-                    dict_bindings.push(crate::win_hotkey::HotkeyBinding {
-                        vk: parsed.vk,
-                        mods: parsed.mods,
-                        profile_id: Some(prof.id.clone()),
-                        press_hold_mode: prof.shortcut_hold,
-                    });
-                }
-            }
-            if let Err(err) = crate::win_hotkey::set_hotkeys(&dict_bindings) {
-                s.message.set(err);
-            }
-            if !subtitle.trim().is_empty()
-                && let Ok(parsed) = parse_shortcut(&subtitle, Os::Windows)
+            let reg_errors = apply_windows_hotkeys(
+                &dictation_keys,
+                &assistant_keys,
+                assistant_holds,
+                &subtitle,
+                &profile_list,
+            );
+            if let Some((_, first_err)) = reg_errors.iter().next() {
+                s.message.set(first_err.clone());
+                prev_reg_err.replace(Some(first_err.clone()));
+            } else if let Some(old_err) = prev_reg_err.replace(None)
+                && s.message.get_untracked() == old_err
             {
-                crate::win_hotkey::set_subtitle_hotkey(parsed.vk, parsed.mods);
-            } else {
-                crate::win_hotkey::clear_subtitle_hotkey();
+                s.message.set(String::new());
             }
-            let mut assistant_bindings = Vec::new();
-            for (slot, raw) in assistant_keys.iter().enumerate() {
-                if raw.trim().is_empty() {
-                    continue;
-                }
-                if let Ok(parsed) = parse_shortcut(raw, Os::Windows) {
-                    assistant_bindings.push(crate::win_hotkey::AssistantHotkeyBinding {
-                        slot,
-                        vk: parsed.vk,
-                        mods: parsed.mods,
-                        press_hold_mode: assistant_holds[slot],
-                    });
-                }
-            }
-            crate::win_hotkey::set_assistant_hotkeys(&assistant_bindings);
+            s.shortcut_reg_errors.set(reg_errors);
         });
     }
 
@@ -3700,5 +3803,51 @@ mod tests {
             ralt.handle_key(VK_RMENU, false, 0),
             Some(CaptureOutcome::Complete(ref s)) if s == "altright"
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_hotkey_registration_populates_and_clears_per_key_errors() {
+        let _guard = crate::win_hotkey::test_lock();
+        crate::win_hotkey::set_hook_errors_for_test(None, None);
+
+        let mut dictation = Shortcuts::default();
+        dictation.0 = vec![
+            Binding {
+                key: "capslock".into(),
+                hold: false,
+            },
+            Binding {
+                key: "mousex1".into(),
+                hold: false,
+            },
+        ];
+        let assistants = [
+            "capslock+a".into(),
+            "mousemiddle".into(),
+            "capslock+q".into(),
+        ];
+        let holds = [false; 3];
+        let subtitle = "mousex2";
+
+        crate::win_hotkey::set_hook_errors_for_test(
+            None,
+            Some("安装系统鼠标钩子失败：拒绝访问".into()),
+        );
+        let errs = apply_windows_hotkeys(&dictation, &assistants, holds, subtitle, &[]);
+        assert!(errs.contains_key("mousex1"));
+        assert!(errs.contains_key("mousex2"));
+        assert!(errs.contains_key("mousemiddle"));
+        assert!(!errs.contains_key("capslock"));
+        assert!(!errs.contains_key("capslock+a"));
+        assert!(!errs.contains_key("capslock+q"));
+
+        crate::win_hotkey::set_hook_errors_for_test(None, None);
+        let resolved = apply_windows_hotkeys(&dictation, &assistants, holds, subtitle, &[]);
+        assert!(resolved.is_empty());
+
+        let _ = crate::win_hotkey::set_hotkeys(&[]);
+        crate::win_hotkey::clear_subtitle_hotkey();
+        let _ = crate::win_hotkey::set_assistant_hotkeys(&[]);
     }
 }

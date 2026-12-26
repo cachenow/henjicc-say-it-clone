@@ -133,6 +133,38 @@ static PRESS_DOWN_TIME: [AtomicU32; MAX_DICTATION_BINDINGS] =
 static HOOK_CLOCK_START: OnceLock<Instant> = OnceLock::new();
 static HOTKEY_GENERATION: AtomicU32 = AtomicU32::new(0);
 static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+static HOOK_ERROR: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+static MOUSE_HOOK_ERROR: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+
+fn set_hook_error(slot: &OnceLock<RwLock<Option<String>>>, err: Option<String>) {
+    if let Ok(mut guard) = slot.get_or_init(|| RwLock::new(None)).write() {
+        *guard = err;
+    }
+}
+
+fn get_hook_error(slot: &OnceLock<RwLock<Option<String>>>) -> Option<String> {
+    slot.get()?.read().ok()?.clone()
+}
+
+pub fn check_binding(vk: u16, label: &str) -> Result<(), String> {
+    if vk == 0 {
+        return Err(format!("{label}无效"));
+    }
+    if is_mouse_button(vk) {
+        if let Some(err) = get_hook_error(&MOUSE_HOOK_ERROR) {
+            return Err(err);
+        }
+    } else if let Some(err) = get_hook_error(&HOOK_ERROR) {
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn set_hook_errors_for_test(kbd: Option<String>, mouse: Option<String>) {
+    set_hook_error(&HOOK_ERROR, kbd);
+    set_hook_error(&MOUSE_HOOK_ERROR, mouse);
+}
 
 static SUB_TARGET_VK: AtomicU16 = AtomicU16::new(0);
 static SUB_TARGET_MODS: AtomicU8 = AtomicU8::new(0);
@@ -371,15 +403,36 @@ pub fn init() {
                 HINSTANCE::default(),
                 0,
             ) {
-                Ok(h) => h,
+                Ok(h) => {
+                    set_hook_error(&HOOK_ERROR, None);
+                    h
+                }
                 Err(error) => {
                     HOOK_INSTALLED.store(false, Ordering::SeqCst);
+                    set_hook_error(&HOOK_ERROR, Some(format!("安装系统键盘钩子失败：{error}")));
                     crate::dlog!("[win_hotkey] 安装键盘钩子失败: {error}");
                     return;
                 }
             };
-            let mouse_hook =
-                SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), HINSTANCE::default(), 0).ok();
+            let mouse_hook = match SetWindowsHookExW(
+                WH_MOUSE_LL,
+                Some(mouse_hook_proc),
+                HINSTANCE::default(),
+                0,
+            ) {
+                Ok(h) => {
+                    set_hook_error(&MOUSE_HOOK_ERROR, None);
+                    Some(h)
+                }
+                Err(error) => {
+                    set_hook_error(
+                        &MOUSE_HOOK_ERROR,
+                        Some(format!("安装系统鼠标钩子失败：{error}")),
+                    );
+                    crate::dlog!("[win_hotkey] 安装鼠标钩子失败: {error}");
+                    None
+                }
+            };
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
                 let _ = TranslateMessage(&msg);
@@ -527,6 +580,9 @@ pub fn set_hotkeys(bindings: &[HotkeyBinding]) -> Result<(), String> {
     if bindings.len() > MAX_DICTATION_BINDINGS {
         return Err(format!("语音输入快捷键不能超过 {MAX_DICTATION_BINDINGS} 个"));
     }
+    for binding in bindings {
+        check_binding(binding.vk, "语音输入快捷键")?;
+    }
     let _generation = HOTKEY_GENERATION
         .fetch_add(1, Ordering::SeqCst)
         .wrapping_add(1);
@@ -557,7 +613,11 @@ pub fn set_hotkeys(bindings: &[HotkeyBinding]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn set_subtitle_hotkey(vk: u16, mods: u8) {
+pub fn set_subtitle_hotkey(vk: u16, mods: u8) -> Result<(), String> {
+    if let Err(err) = check_binding(vk, "实时字幕快捷键") {
+        clear_subtitle_hotkey();
+        return Err(err);
+    }
     SUB_TARGET_VK.store(0, Ordering::SeqCst);
     SUB_TARGET_MODS.store(mods, Ordering::SeqCst);
     SUB_TRIGGERED.store(false, Ordering::SeqCst);
@@ -567,6 +627,7 @@ pub fn set_subtitle_hotkey(vk: u16, mods: u8) {
         signal_lock_key(LockKeyCommand::ForceOff(vk));
     }
     refresh_capslock_mod_active();
+    Ok(())
 }
 
 pub fn clear_subtitle_hotkey() {
@@ -577,7 +638,15 @@ pub fn clear_subtitle_hotkey() {
     refresh_capslock_mod_active();
 }
 
-pub fn set_assistant_hotkeys(bindings: &[AssistantHotkeyBinding]) {
+pub fn set_assistant_hotkeys(bindings: &[AssistantHotkeyBinding]) -> Result<(), String> {
+    for binding in bindings {
+        if binding.slot >= MAX_ASSISTANT_BINDINGS {
+            return Err(format!(
+                "智能助手快捷键槽位超出上限（最多 {MAX_ASSISTANT_BINDINGS} 个）"
+            ));
+        }
+        check_binding(binding.vk, "智能助手快捷键")?;
+    }
     for slot in 0..MAX_ASSISTANT_BINDINGS {
         ASSISTANT_VKS[slot].store(0, Ordering::SeqCst);
         ASSISTANT_MODS[slot].store(0, Ordering::SeqCst);
@@ -587,9 +656,6 @@ pub fn set_assistant_hotkeys(bindings: &[AssistantHotkeyBinding]) {
         ASSISTANT_SEQUENCE[slot].fetch_add(1, Ordering::SeqCst);
     }
     for binding in bindings {
-        if binding.slot >= MAX_ASSISTANT_BINDINGS {
-            continue;
-        }
         let slot = binding.slot;
         ASSISTANT_MODS[slot].store(binding.mods, Ordering::SeqCst);
         ASSISTANT_PRESS_HOLD[slot].store(binding.press_hold_mode, Ordering::SeqCst);
@@ -599,6 +665,7 @@ pub fn set_assistant_hotkeys(bindings: &[AssistantHotkeyBinding]) {
         }
     }
     refresh_capslock_mod_active();
+    Ok(())
 }
 
 fn refresh_capslock_mod_active() {
@@ -1913,18 +1980,23 @@ fn handle_binding_event(
 }
 
 #[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-
     #[test]
     fn capslock_modifier_tracks_active_state_and_cancels_pending_standalone() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = test_lock();
+        set_hook_errors_for_test(None, None);
         set_capturing(false);
         clear_subtitle_hotkey();
         set_hotkeys(&[]).unwrap();
-        set_assistant_hotkeys(&[]);
+        set_assistant_hotkeys(&[]).unwrap();
         assert!(!CAPSLOCK_MOD_ACTIVE.load(Ordering::SeqCst));
 
         set_hotkeys(&[HotkeyBinding {
@@ -1939,7 +2011,8 @@ mod tests {
             vk: u16::from(b'A'),
             mods: MOD_CAPSLOCK,
             press_hold_mode: false,
-        }]);
+        }])
+        .unwrap();
         assert!(CAPSLOCK_MOD_ACTIVE.load(Ordering::SeqCst));
         assert!(should_swallow_injected_key(VK_CAPITAL, 0));
         assert!(!should_swallow_injected_key(VK_CAPITAL, INTERNAL_EXTRA_INFO));
@@ -1951,17 +2024,18 @@ mod tests {
         assert!(!TRIGGERED[0].load(Ordering::SeqCst));
         assert_ne!(PRESS_SEQUENCE[0].load(Ordering::SeqCst), seq_before);
 
-        set_assistant_hotkeys(&[]);
+        set_assistant_hotkeys(&[]).unwrap();
         assert!(!CAPSLOCK_MOD_ACTIVE.load(Ordering::SeqCst));
         set_hotkeys(&[]).unwrap();
     }
 
     #[test]
     fn non_lock_toggle_hotkey_resets_on_release_and_retriggers() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = test_lock();
+        set_hook_errors_for_test(None, None);
         set_capturing(false);
         clear_subtitle_hotkey();
-        set_assistant_hotkeys(&[]);
+        set_assistant_hotkeys(&[]).unwrap();
         let vk = 0x77u16; // VK_F8
         set_hotkeys(&[HotkeyBinding {
             vk,
@@ -1989,6 +2063,51 @@ mod tests {
     }
 
     #[test]
+    fn subtitle_and_assistant_setters_report_errors_and_recover() {
+        let _guard = test_lock();
+        set_hook_errors_for_test(None, None);
+        assert!(set_subtitle_hotkey(0, 0).is_err());
+        assert!(
+            set_assistant_hotkeys(&[AssistantHotkeyBinding {
+                slot: MAX_ASSISTANT_BINDINGS,
+                vk: u16::from(b'A'),
+                mods: MOD_CAPSLOCK,
+                press_hold_mode: false,
+            }])
+            .is_err()
+        );
+
+        set_hook_errors_for_test(None, Some("安装系统鼠标钩子失败：拒绝访问".into()));
+        assert!(set_subtitle_hotkey(VK_XBUTTON1, 0).is_err());
+        assert!(set_subtitle_hotkey(0x77, 0).is_ok());
+
+        set_hook_errors_for_test(Some("安装系统键盘钩子失败：拒绝访问".into()), None);
+        assert!(
+            set_assistant_hotkeys(&[AssistantHotkeyBinding {
+                slot: 0,
+                vk: u16::from(b'Q'),
+                mods: MOD_CAPSLOCK,
+                press_hold_mode: false,
+            }])
+            .is_err()
+        );
+
+        set_hook_errors_for_test(None, None);
+        assert!(set_subtitle_hotkey(VK_XBUTTON1, 0).is_ok());
+        assert!(
+            set_assistant_hotkeys(&[AssistantHotkeyBinding {
+                slot: 0,
+                vk: u16::from(b'Q'),
+                mods: MOD_CAPSLOCK,
+                press_hold_mode: false,
+            }])
+            .is_ok()
+        );
+        clear_subtitle_hotkey();
+        set_assistant_hotkeys(&[]).unwrap();
+    }
+
+    #[test]
     fn synthetic_tap_and_peripheral_instant_triggers_match_formal_policy() {
         assert_eq!(toggle_trigger_delay_ms(VK_MEDIA_PLAY_PAUSE, false), 0);
         assert_eq!(toggle_trigger_delay_ms(VK_MBUTTON, false), 0);
@@ -2010,7 +2129,7 @@ mod tests {
 
     #[test]
     fn numpad_enter_and_swallowed_bitmap_pair_correctly() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = test_lock();
         assert_eq!(normalize_hook_vk(0x0D, 0), 0x0D);
         assert_eq!(normalize_hook_vk(0x0D, LLKHF_EXTENDED.0), VK_NUMPAD_ENTER);
         clear_swallowed_key(VK_NUMPAD_ENTER);

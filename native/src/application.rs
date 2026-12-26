@@ -1930,7 +1930,24 @@ impl Preferences {
         if self.context.trim().is_empty() {
             return String::new();
         }
-        let terms = self.hotword_terms().join(" ");
+        let mut seen = std::collections::HashSet::new();
+        let mut merged = Vec::new();
+        for term in self
+            .hotword_terms()
+            .into_iter()
+            .chain(crate::snippets::collect_hotwords(
+                &self.snippets,
+                self.snippets_enabled,
+            ))
+        {
+            if merged.len() >= MAX_HOTWORDS {
+                break;
+            }
+            if seen.insert(term.to_lowercase()) {
+                merged.push(term);
+            }
+        }
+        let terms = merged.join(" ");
         let replaced = self.context.replace(HOTWORDS_PLACEHOLDER, &terms);
         replaced.trim().chars().take(MAX_CONTEXT_CHARS).collect()
     }
@@ -3537,5 +3554,43 @@ mod tests {
             p.extra_local_polish_for(Some(crate::engine::Task::Summary)),
             Some("extra-polish-v1")
         );
+    }
+
+    #[test]
+    fn render_context_preview_merges_enabled_snippet_hotwords() {
+        let mut p = Preferences {
+            hotwords: vec![Hotword {
+                text: "SayIt".into(),
+                weight: 4,
+            }],
+            context: "术语：{{hotwords}}。".into(),
+            snippets_enabled: false,
+            snippets: vec![
+                Snippet {
+                    id: "s1".into(),
+                    enabled: true,
+                    trigger: "开票信息".into(),
+                    aliases: vec!["开发票".into(), "sayit".into()],
+                    shortcut_code: String::new(),
+                    content: "抬头：示例公司".into(),
+                },
+                Snippet {
+                    id: "s2".into(),
+                    enabled: false,
+                    trigger: "停用短语".into(),
+                    aliases: vec![],
+                    shortcut_code: String::new(),
+                    content: "不会并入".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(p.render_context_preview(), "术语：SayIt。");
+
+        p.snippets_enabled = true;
+        assert_eq!(p.render_context_preview(), "术语：SayIt 开票信息 开发票。");
+
+        p.context = "纯静态上下文".into();
+        assert_eq!(p.render_context_preview(), "纯静态上下文");
     }
 }

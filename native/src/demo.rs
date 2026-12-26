@@ -4,6 +4,22 @@ use nsh_core::{TransformKind, platform::Lifecycle};
 const PHRASE: &str = "下午三点开会，记得带周报";
 const SEND: &str = "M12 20V4m-7 7 7-7 7 7";
 
+fn should_animate(preview: bool, lifecycle: Lifecycle, window: Option<(bool, bool)>) -> bool {
+    preview
+        || (lifecycle != Lifecycle::Background
+            && window.is_some_and(|(visible, focused)| visible && focused))
+}
+
+fn demo_active(preview: bool) -> Memo<bool> {
+    computed(move || {
+        should_animate(
+            preview,
+            lifecycle(),
+            desk::window_state().map(|w| (w.visible, w.focused)),
+        )
+    })
+}
+
 pub(crate) fn timeline(s: Studio, ms: f32, still: f32) -> AnimatedValue {
     #[cfg(windows)]
     if s.preview {
@@ -12,11 +28,7 @@ pub(crate) fn timeline(s: Studio, ms: f32, still: f32) -> AnimatedValue {
         }
     }
     let clock = animated_value(0.);
-    let running = computed(move || {
-        s.preview
-            || (lifecycle() != Lifecycle::Background
-                && desk::window_state().is_none_or(|w| w.visible))
-    });
+    let running = demo_active(s.preview);
     effect(move || {
         if reduce_motion() || !running.get() {
             clock.set(still);
@@ -970,11 +982,7 @@ pub fn trigger_guide(s: Studio, pending_caps: Signal<bool>) -> View {
     cleanup(move || {
         timer_gen.replace(timer_gen.get().wrapping_add(1));
     });
-    let active = computed(move || {
-        s.preview
-            || (lifecycle() != Lifecycle::Background
-                && desk::window_state().is_none_or(|w| w.visible))
-    });
+    let active = demo_active(s.preview);
     effect(move || {
         let _ = binding.get();
         let epoch = timer_gen.get().wrapping_add(1);
@@ -1679,17 +1687,10 @@ pub fn subtitle_sample(s: Studio) -> [Signal<String>; 2] {
         update((cycle as f32 * frame / 100.) as u64);
         return [source, translation];
     }
-    let active = computed(move || {
-        s.preview
-            || (lifecycle() != Lifecycle::Background
-                && desk::window_state().is_none_or(|w| w.visible))
-    });
+    let active = demo_active(s.preview);
     effect(move || {
-        if reduce_motion() {
+        if reduce_motion() || !active.get() {
             update(spans[0] - 1);
-            return;
-        }
-        if !active.get() {
             return;
         }
         let start = std::time::Instant::now();
@@ -2408,5 +2409,36 @@ mod tests {
         let translation = CaptionFrame::new(&style, 1920., 1080.);
         assert_eq!(translation.height, source.height);
         assert_eq!(translation.top, source.top)
+    }
+
+    #[test]
+    fn background_or_unfocused_window_pauses_demo_animation() {
+        assert!(should_animate(true, Lifecycle::Background, None));
+        assert!(should_animate(
+            false,
+            Lifecycle::Active,
+            Some((true, true))
+        ));
+        assert!(!should_animate(
+            false,
+            Lifecycle::Active,
+            Some((true, false))
+        ));
+        assert!(!should_animate(
+            false,
+            Lifecycle::Inactive,
+            Some((true, false))
+        ));
+        assert!(!should_animate(
+            false,
+            Lifecycle::Active,
+            Some((false, true))
+        ));
+        assert!(!should_animate(
+            false,
+            Lifecycle::Background,
+            Some((true, true))
+        ));
+        assert!(!should_animate(false, Lifecycle::Active, None));
     }
 }

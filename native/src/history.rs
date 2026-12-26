@@ -513,6 +513,9 @@ fn play_history_wav(
                 cpal::SampleFormat::U16 => {
                     build_playback_stream::<u16>(&device, &config, samples, channels, step, my_gen, done_tx)
                 }
+                cpal::SampleFormat::I32 => {
+                    build_playback_stream::<i32>(&device, &config, samples, channels, step, my_gen, done_tx)
+                }
                 other => return Err(format!("不支持的音频输出格式：{other:?}")),
             }
             .map_err(|e| format!("播放历史录音失败：{e}"))?;
