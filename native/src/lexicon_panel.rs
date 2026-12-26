@@ -434,7 +434,7 @@ fn push_now(s: Studio) {
                 Ok(r) => {
                     if target.ext.is_none() && target.id == "bailian" && decision.apply_vocab_ids {
                         let filtered =
-                            crate::engine::cloud::wire::filter_nsh_beta_vocab_ids(&r.vocabulary_ids);
+                            crate::identity::filter_bailian_vocab_ids(&r.vocabulary_ids);
                         let bound_ws = req_token.workspace_id.clone();
                         s.prefs.update(|p| {
                             p.bailian_vocab_ids = filtered;
@@ -575,7 +575,7 @@ fn pull_now(s: Studio) {
         match outcome {
             Ok(res) => {
                 let filtered =
-                    crate::engine::cloud::wire::filter_nsh_beta_vocab_ids(&res.vocabulary_ids);
+                    crate::identity::filter_bailian_vocab_ids(&res.vocabulary_ids);
                 let bound_ws = req_token.workspace_id.clone();
                 if decision.apply_pulled_hotwords
                     && let Some(words) = res.hotwords
@@ -744,7 +744,7 @@ fn clear_now(s: Studio, on_done: impl Fn() + 'static) {
                 Ok(r) => {
                     if target.ext.is_none() && target.id == "bailian" && decision.apply_vocab_ids {
                         let filtered =
-                            crate::engine::cloud::wire::filter_nsh_beta_vocab_ids(&r.vocabulary_ids);
+                            crate::identity::filter_bailian_vocab_ids(&r.vocabulary_ids);
                         let bound_ws = req_token.workspace_id.clone();
                         s.prefs.update(|p| {
                             p.bailian_vocab_ids = filtered;
@@ -2249,7 +2249,7 @@ mod tests {
         assert!(!d_pull.apply_pulled_hotwords);
         assert!(d_pull.schedule_followup_push);
 
-        // 6. 正式版共享前缀 ID 与不同业务空间的旧词表 ID 不得被测试版 ASR/Push 沿用；非 ASCII 业务空间被拒绝。
+        // 6. 正式版与测试版各自隔离百炼词表前缀，不同业务空间的旧词表 ID 自动失效；非 ASCII 业务空间被拒绝。
         let mut p = Preferences::default();
         p.bailian_vocab_ids.insert(
             "fun-asr-realtime-2026-02-28".into(),
@@ -2258,8 +2258,39 @@ mod tests {
         p.bailian_vocab_ids
             .insert("fun-asr".into(), "vocab-nshbhwfa-beta1".into());
         let eff = p.effective_bailian_vocab_ids();
-        assert!(!eff.contains_key("fun-asr-realtime-2026-02-28"));
-        assert_eq!(eff.get("fun-asr").map(String::as_str), Some("vocab-nshbhwfa-beta1"));
+        if crate::identity::IS_BETA {
+            assert!(!eff.contains_key("fun-asr-realtime-2026-02-28"));
+            assert_eq!(
+                eff.get("fun-asr").map(String::as_str),
+                Some("vocab-nshbhwfa-beta1")
+            );
+        } else {
+            assert_eq!(
+                eff.get("fun-asr-realtime-2026-02-28").map(String::as_str),
+                Some("vocab-deskhwrl-prod")
+            );
+            assert!(!eff.contains_key("fun-asr"));
+        }
+        let prod_only = sayit_sdk_host::host::filter_bailian_vocab_ids(
+            sayit_sdk_host::host::PRODUCT_ID_PRODUCTION,
+            &p.bailian_vocab_ids,
+        );
+        assert_eq!(
+            prod_only
+                .get("fun-asr-realtime-2026-02-28")
+                .map(String::as_str),
+            Some("vocab-deskhwrl-prod")
+        );
+        assert!(!prod_only.contains_key("fun-asr"));
+        let beta_only = sayit_sdk_host::host::filter_bailian_vocab_ids(
+            sayit_sdk_host::host::PRODUCT_ID_NSH_BETA,
+            &p.bailian_vocab_ids,
+        );
+        assert!(!beta_only.contains_key("fun-asr-realtime-2026-02-28"));
+        assert_eq!(
+            beta_only.get("fun-asr").map(String::as_str),
+            Some("vocab-nshbhwfa-beta1")
+        );
 
         p.provider_config
             .entry("bailian".into())

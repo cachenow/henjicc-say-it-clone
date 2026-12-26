@@ -1,6 +1,6 @@
-//! 隔离于测试版数据目录的外部 AI（MCP）数据桥接、归属校验与字幕过滤单源同步。
+//! 外部 AI（MCP）数据桥接、目录归属校验与字幕过滤单源同步。
 //!
-//! 严格仅访问测试版独立数据根（带 `.sayit-nsh-beta-root.json` 归属标记），绝不读写正式版目录。
+//! 正式版直接读写当前有效数据目录，测试版隔离模式（`beta-isolated`）严格校验 `.sayit-nsh-beta-root.json` 归属标记。
 //! - 听写历史与个性设定：原生版为主权威源，开启 MCP 时向 `nsh-mcp-history.json` / `nsh-mcp-persona.json`
 //!   单向原子投影，关闭 MCP 或切换/重置目录时立即撤权并清理投影文件。
 //! - 实时字幕过滤：`subtitle-filter.json` 为桌面端唯一持久化权威源，与 `sayit-mcp` 共享同一文件并热同步。
@@ -13,7 +13,7 @@ use crate::application::{
         sanitize_subtitle_filter_config, write_filter_config_atomically,
     },
 };
-use crate::settings_ext::{strip_verbatim, touches_production_dir};
+use crate::settings_ext::{path_is_production_dir, strip_verbatim, touches_production_dir};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -23,7 +23,7 @@ use std::time::SystemTime;
 pub const MCP_CONFIG_FILE: &str = "mcp-config.json";
 pub const PROPOSAL_FILE: &str = "persona-proposal.json";
 pub const BETA_ROOT_MARKER_FILE: &str = ".sayit-nsh-beta-root.json";
-pub const BETA_PRODUCT_ID: &str = crate::ID;
+pub const BETA_PRODUCT_ID: &str = "com.henjicc.sayit.nshbeta";
 pub const NSH_MCP_HISTORY_FILE: &str = "nsh-mcp-history.json";
 pub const NSH_MCP_PERSONA_FILE: &str = "nsh-mcp-persona.json";
 const MAX_MARKER_BYTES: u64 = 4 * 1024;
@@ -146,7 +146,7 @@ pub fn is_link_or_junction(meta: &std::fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-/// 校验已有目录为非链接且解析后不指向正式版数据目录；绝不穿越符号链接或联接点操作正式版文件。
+/// 校验已有目录为非链接且在测试版隔离模式下不指向正式版数据目录；绝不穿越符号链接或联接点操作文件。
 fn validate_existing_beta_dir(dir: &Path) -> Result<PathBuf, String> {
     if !dir.is_absolute() || touches_production_dir(dir) {
         return Err("数据目录非法或指向正式版目录，已拒绝操作".into());
@@ -165,13 +165,31 @@ fn validate_existing_beta_dir(dir: &Path) -> Result<PathBuf, String> {
     Ok(canon)
 }
 
-pub fn ensure_beta_root_marker(dir: &Path) -> Result<(), String> {
-    if !dir.is_absolute() || touches_production_dir(dir) {
+fn validate_existing_beta_dir_strict(dir: &Path) -> Result<PathBuf, String> {
+    if !dir.is_absolute() || path_is_production_dir(dir) {
+        return Err("数据目录非法或指向正式版目录，已拒绝操作".into());
+    }
+    let meta =
+        std::fs::symlink_metadata(dir).map_err(|e| format!("读取数据目录属性失败：{e}"))?;
+    if is_link_or_junction(&meta) || !meta.is_dir() {
+        return Err("数据目录是符号链接、联接点或非目录，已拒绝操作".into());
+    }
+    let canon = std::fs::canonicalize(dir)
+        .map(strip_verbatim)
+        .map_err(|e| format!("解析数据目录真实路径失败：{e}"))?;
+    if path_is_production_dir(&canon) {
+        return Err("数据目录真实路径指向正式版目录，已拒绝操作".into());
+    }
+    Ok(canon)
+}
+
+pub fn ensure_beta_root_marker_strict(dir: &Path) -> Result<(), String> {
+    if !dir.is_absolute() || path_is_production_dir(dir) {
         return Err("数据目录非法或指向正式版目录，拒绝写入原生测试版归属标记".into());
     }
-    crate::settings_ext::verify_no_link_in_ancestors(dir)?;
+    crate::settings_ext::verify_no_link_in_ancestors_for_mode(dir, true)?;
     std::fs::create_dir_all(dir).map_err(|e| format!("创建数据目录失败：{e}"))?;
-    let canon = validate_existing_beta_dir(dir)?;
+    let canon = validate_existing_beta_dir_strict(dir)?;
     let marker_path = canon.join(BETA_ROOT_MARKER_FILE);
     if let Ok(meta) = std::fs::symlink_metadata(&marker_path)
         && (is_link_or_junction(&meta) || !meta.is_file())
@@ -190,8 +208,21 @@ pub fn ensure_beta_root_marker(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("写入原生测试版归属标记失败：{e}"))
 }
 
+pub fn ensure_beta_root_marker(dir: &Path) -> Result<(), String> {
+    if crate::identity::IS_BETA {
+        return ensure_beta_root_marker_strict(dir);
+    }
+    if !dir.is_absolute() {
+        return Err("数据目录非法，已拒绝操作".into());
+    }
+    crate::settings_ext::verify_no_link_in_ancestors(dir)?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建数据目录失败：{e}"))?;
+    let _ = validate_existing_beta_dir(dir)?;
+    Ok(())
+}
+
 pub fn verify_beta_root_marker(dir: &Path) -> Result<(), String> {
-    let canon = validate_existing_beta_dir(dir)?;
+    let canon = validate_existing_beta_dir_strict(dir)?;
     let marker_path = canon.join(BETA_ROOT_MARKER_FILE);
     let meta = std::fs::symlink_metadata(&marker_path)
         .map_err(|_| "目录缺少原生测试版归属标记".to_string())?;
@@ -464,11 +495,20 @@ pub fn build_status(dir: &Path) -> McpStatus {
     let (binary_path, binary_ready) = resolve_mcp_binary();
     let binary_str = binary_path.to_string_lossy().into_owned();
     let data_str = dir.to_string_lossy().into_owned();
+    let args = if crate::identity::IS_BETA {
+        vec![
+            "--data-dir".to_owned(),
+            data_str.clone(),
+            "--strict-data-dir".to_owned(),
+        ]
+    } else {
+        vec!["--data-dir".to_owned(), data_str.clone()]
+    };
     let config_json = serde_json::to_string_pretty(&json!({
         "mcpServers": {
             "sayit": {
                 "command": binary_str,
-                "args": ["--data-dir", data_str, "--strict-data-dir"]
+                "args": args
             }
         }
     }))
@@ -561,7 +601,7 @@ fn write_history(
     };
     let snapshot = NshHistorySnapshot {
         schema_version: 1,
-        product_id: BETA_PRODUCT_ID.to_owned(),
+        product_id: crate::identity::PRODUCT_ID.to_owned(),
         history_enabled,
         save_history: history_enabled && save_history,
         entries,
@@ -597,7 +637,7 @@ pub fn enable_with_snapshots(
 fn write_persona(canon: &Path, data: &PersonaSnapshotData) -> Result<(), String> {
     let snapshot = NshPersonaSnapshot {
         schema_version: 1,
-        product_id: BETA_PRODUCT_ID.to_owned(),
+        product_id: crate::identity::PRODUCT_ID.to_owned(),
         hotwords: data.hotwords.clone(),
         context_template: data.context_template.clone(),
         local_rules_enabled: data.local_rules_enabled,
@@ -903,14 +943,22 @@ mod tests {
         let st = set_enabled(&dir, true).unwrap();
         assert!(st.enabled);
         assert!(read_enabled(&dir));
-        assert!(verify_beta_root_marker(&dir).is_ok());
+        if crate::identity::IS_BETA {
+            assert!(verify_beta_root_marker(&dir).is_ok());
+        } else {
+            assert!(!dir.join(BETA_ROOT_MARKER_FILE).exists());
+        }
         let parsed: serde_json::Value = serde_json::from_str(&st.config_json).unwrap();
         assert_eq!(parsed["mcpServers"]["sayit"]["args"][0], "--data-dir");
         assert_eq!(
             parsed["mcpServers"]["sayit"]["args"][1],
             canonical_str(&dir)
         );
-        assert_eq!(parsed["mcpServers"]["sayit"]["args"][2], "--strict-data-dir");
+        if crate::identity::IS_BETA {
+            assert_eq!(parsed["mcpServers"]["sayit"]["args"][2], "--strict-data-dir");
+        } else {
+            assert_eq!(parsed["mcpServers"]["sayit"]["args"].as_array().unwrap().len(), 2);
+        }
 
         let mut rec = crate::history::Record::new(Page::Dictation.name(), "已完成", "测试内容".into());
         rec.mark_persisted();
@@ -1073,13 +1121,13 @@ mod tests {
         let bridge = SubtitleFilterBridge::new();
         bridge.bootstrap(&dir, &prefs.subtitle_filter);
 
-        // 2. 启动真实 sayit-mcp 子进程（--data-dir <dir> --strict-data-dir），通过真实 stdio JSON-RPC 交互
+        // 2. 启动真实 sayit-mcp 子进程，通过真实 stdio JSON-RPC 交互
+        let mut mcp_args = vec!["--data-dir".to_owned(), dir.to_string_lossy().into_owned()];
+        if crate::identity::IS_BETA {
+            mcp_args.push("--strict-data-dir".to_owned());
+        }
         let mut child = Command::new(&bin)
-            .args([
-                "--data-dir",
-                dir.to_string_lossy().as_ref(),
-                "--strict-data-dir",
-            ])
+            .args(&mcp_args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

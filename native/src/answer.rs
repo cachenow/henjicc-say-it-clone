@@ -68,7 +68,7 @@ fn capsule_session_id() -> String {
 pub(crate) struct Card;
 impl OverlaySpec for Card {
     const NAME: &'static str = "sayit-nsh-answer";
-    const TITLE: &'static str = "说吧！智能助手 · 测试版";
+    const TITLE: &'static str = crate::identity::TITLE_ANSWER;
     const PLACEMENT: Placement = Placement::Free;
     const CLICK_THROUGH: bool = false;
     const FOCUSABLE: bool = true;
@@ -109,7 +109,7 @@ impl OverlaySpec for Card {
 struct Dock;
 impl OverlaySpec for Dock {
     const NAME: &'static str = "sayit-nsh-assistant-dock";
-    const TITLE: &'static str = "说吧！智能助手气泡 · 测试版";
+    const TITLE: &'static str = crate::identity::TITLE_ANSWER_BUBBLE;
     const PLACEMENT: Placement = Placement::Free;
     const CLICK_THROUGH: bool = false;
     const FOCUSABLE: bool = false;

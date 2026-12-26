@@ -207,18 +207,20 @@ pub fn about(s: Studio) -> View {
                 .gap(px(6.))
                 .mt(px(4.))
                 .child(line(
-                    format!("版本 {}", crate::settings_ext::app_version()),
+                    format!("版本 {}", crate::identity::DISPLAY_VERSION),
                     13.,
                     t.muted,
                 ))
-                .child(
-                    view()
-                        .rounded(px(4.))
-                        .bg(t.hover_bg())
-                        .px(px(6.))
-                        .py(px(1.))
-                        .child(line("测试版", 11., t.muted)),
-                ),
+                .when(crate::identity::IS_BETA, |v| {
+                    v.child(
+                        view()
+                            .rounded(px(4.))
+                            .bg(t.hover_bg())
+                            .px(px(6.))
+                            .py(px(1.))
+                            .child(line("测试版", 11., t.muted)),
+                    )
+                }),
         )
         .child(
             view()
@@ -274,18 +276,20 @@ pub fn about_info_section(s: Studio) -> View {
                                         .font_weight(FontWeight::SEMIBOLD),
                                 )
                                 .child(line(
-                                    format!("版本 {}", crate::settings_ext::app_version()),
+                                    format!("版本 {}", crate::identity::DISPLAY_VERSION),
                                     12.,
                                     t.muted,
                                 ))
-                                .child(
-                                    view()
-                                        .rounded(px(4.))
-                                        .bg(t.hover_bg())
-                                        .px(px(6.))
-                                        .py(px(1.))
-                                        .child(line("测试版", 11., t.muted)),
-                                ),
+                                .when(crate::identity::IS_BETA, |v| {
+                                    v.child(
+                                        view()
+                                            .rounded(px(4.))
+                                            .bg(t.hover_bg())
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .child(line("测试版", 11., t.muted)),
+                                    )
+                                }),
                         )
                         .child(dynamic(move || {
                             let msg = info.get();
@@ -494,7 +498,11 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
             title: "偏好设置",
             ok: s.preview || s.can_save.get(),
             detail: if s.preview || s.can_save.get() {
-                "使用测试版独立数据目录"
+                if crate::identity::IS_BETA {
+                    "使用测试版独立数据目录"
+                } else {
+                    "正常读取并自动保存"
+                }
             } else {
                 "偏好读取失败，已暂停自动保存"
             }

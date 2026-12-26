@@ -97,10 +97,14 @@ fn main() -> std::process::ExitCode {
             AppSource::Rust(root),
             AppOptions {
                 app_id: sayit_nsh::ID.into(),
-                title: sayit_nsh::i18n::t_for(sayit_nsh::i18n::resolve(""), "说吧！测试版")
-                    .into_owned(),
+                title: sayit_nsh::i18n::t_for(
+                    sayit_nsh::i18n::resolve(""),
+                    sayit_nsh::identity::APP_TITLE,
+                )
+                .into_owned(),
                 icon: embedded_icon_path(),
-                single_instance: true,
+                data_dir: sayit_nsh::identity::initial_data_dir(),
+                single_instance: sayit_nsh::identity::cli_or_env_data_dir().is_none(),
                 file_types: sayit_file_types(),
                 size: adaptive_initial_size(),
                 limits: Limits::standalone(),
@@ -109,7 +113,11 @@ fn main() -> std::process::ExitCode {
         )
     }
     #[cfg(target_os = "macos")]
-    nsh_macos_app::run_rust(root)
+    {
+        // `nsh-macos-app 0.9.0` 仅暴露 `run_rust(root)`，不接受自定义 `AppOptions::data_dir`；
+        // macOS 下 `--data-dir` / `SAYIT_DATA_DIR` 隔离由 `settings.rs` 与 `settings_ext.rs` 直接落盘保障。
+        nsh_macos_app::run_rust(root)
+    }
 }
 
 #[cfg(test)]

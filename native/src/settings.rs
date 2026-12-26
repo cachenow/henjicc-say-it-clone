@@ -13,6 +13,9 @@ pub fn save(p: &Preferences) -> Result<(), String> {
         return Err("本地设置文件（storage.json）已损坏，已暂停保存，请先修复或重置数据".into());
     }
     let encoded = serde_json::to_string(p).map_err(|e| format!("偏好编码失败：{e}"))?;
+    if let Some(path) = direct_override_storage_path() {
+        return write_storage_item_atomic(&path, "preferences", &encoded);
+    }
     Storage::set_item("preferences", encoded).map_err(|e| format!("偏好保存失败：{e}"))
 }
 
@@ -557,7 +560,147 @@ pub(crate) fn fresh_install_preferences(_needs_setup: bool) -> Preferences {
     prefs
 }
 
+#[cfg(not(target_os = "macos"))]
+fn same_dir_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// 当通过 `--data-dir` / `SAYIT_DATA_DIR` 指定了隔离目录、且平台运行时未将该目录透传给
+/// `nsh-core`（例如 macOS `nsh-macos-app 0.9.0` 仅暴露 `run_rust`）时，返回隔离目录内的
+/// `storage.json` 路径以直接读写，避免回退或污染默认产品目录。
+fn direct_override_storage_path() -> Option<std::path::PathBuf> {
+    let override_dir = crate::identity::cli_or_env_data_dir()?;
+    #[cfg(target_os = "macos")]
+    {
+        Some(override_dir.join("storage.json"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if nsh_core::element::data_dir()
+            .as_deref()
+            .is_some_and(|engine_dir| same_dir_path(engine_dir, &override_dir))
+        {
+            None
+        } else {
+            Some(override_dir.join("storage.json"))
+        }
+    }
+}
+
+fn replace_storage_file_atomic(
+    tmp_path: &std::path::Path,
+    dest_path: &std::path::Path,
+) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
+        use windows::core::PCWSTR;
+        let src: Vec<u16> = tmp_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst: Vec<u16> = dest_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            MoveFileExW(
+                PCWSTR(src.as_ptr()),
+                PCWSTR(dst.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING,
+            )
+            .map_err(|_| std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(tmp_path, dest_path)
+    }
+}
+
+fn reject_storage_symlink(path: &std::path::Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("拒绝写入符号链接设置路径：{}", path.display()))
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("读取设置路径属性失败（{}）：{err}", path.display())),
+    }
+}
+
+fn write_storage_item_atomic(
+    path: &std::path::Path,
+    key: &str,
+    value: &str,
+) -> Result<(), String> {
+    use std::io::Write;
+    let parent = path.parent().ok_or("无法定位设置文件目录")?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("创建设置目录失败：{e}"))?;
+    reject_storage_symlink(parent)?;
+    reject_storage_symlink(path)?;
+
+    let mut map = match std::fs::read(path) {
+        Ok(bytes) => {
+            let parsed: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("本地设置文件（storage.json）已损坏，已拒绝覆盖：{e}"))?;
+            parsed
+                .as_object()
+                .cloned()
+                .ok_or_else(|| "本地设置文件（storage.json）格式异常，已拒绝覆盖".to_string())?
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(err) => return Err(format!("读取本地设置文件失败：{err}")),
+    };
+    map.insert(key.to_owned(), serde_json::Value::String(value.to_owned()));
+    let payload =
+        serde_json::to_vec(&serde_json::Value::Object(map)).map_err(|e| format!("偏好编码失败：{e}"))?;
+
+    let tmp = parent.join(format!(
+        ".storage.json.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    reject_storage_symlink(&tmp)?;
+    let write_res = (|| -> Result<(), String> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp)
+            .map_err(|e| format!("创建临时设置文件失败：{e}"))?;
+        file.write_all(&payload)
+            .map_err(|e| format!("写入临时设置文件失败：{e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("刷盘临时设置文件失败：{e}"))?;
+        drop(file);
+        reject_storage_symlink(path)?;
+        replace_storage_file_atomic(&tmp, path)
+            .map_err(|e| format!("偏好保存失败：{e}"))?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_res
+}
+
 fn storage_file_path() -> Option<std::path::PathBuf> {
+    if let Some(dir) = crate::identity::cli_or_env_data_dir() {
+        return Some(dir.join("storage.json"));
+    }
     if let Some(dir) = nsh_core::element::data_dir() {
         return Some(dir.join("storage.json"));
     }
@@ -600,17 +743,21 @@ pub fn preferences(
     message: Signal<String>,
 ) -> (Signal<Preferences>, Signal<bool>, Option<String>) {
     let loaded: Result<Option<Preferences>, String> = if persist {
-        match storage_file_path() {
-            Some(path) => match inspect_storage_preferences(&path) {
-                Ok(Some(prefs)) => Ok(Some(prefs)),
-                Ok(None) => Storage::get_item("preferences")
+        if let Some(path) = direct_override_storage_path() {
+            inspect_storage_preferences(&path)
+        } else {
+            match storage_file_path() {
+                Some(path) => match inspect_storage_preferences(&path) {
+                    Ok(Some(prefs)) => Ok(Some(prefs)),
+                    Ok(None) => Storage::get_item("preferences")
+                        .map(|value| decode(&value).map_err(|e| e.to_string()))
+                        .transpose(),
+                    Err(err) => Err(err),
+                },
+                None => Storage::get_item("preferences")
                     .map(|value| decode(&value).map_err(|e| e.to_string()))
                     .transpose(),
-                Err(err) => Err(err),
-            },
-            None => Storage::get_item("preferences")
-                .map(|value| decode(&value).map_err(|e| e.to_string()))
-                .transpose(),
+            }
         }
     } else {
         Ok(None)
@@ -641,6 +788,16 @@ pub fn preferences(
         }
     }
     normalize_preferences(&mut prefs);
+    #[cfg(any(windows, target_os = "macos"))]
+    if persist && loaded.is_ok() {
+        if let Some(dir) = crate::services::directory()
+            && let Ok(discovered) = crate::services::scan_saved_keys_in_vault(&dir, &prefs)
+            && !discovered.is_empty()
+            && crate::services::apply_discovered_saved_keys_initial(&mut prefs, &discovered)
+        {
+            let _ = save(&prefs);
+        }
+    }
     let signal = signal(prefs);
     let can_save = signal_bool(persist && loaded.is_ok());
     let init_error = loaded.err();
@@ -678,16 +835,22 @@ pub(crate) fn persisted_for_preview() -> Option<Preferences> {
 
 #[cfg(any(windows, target_os = "macos"))]
 fn beta_storage_path() -> Option<std::path::PathBuf> {
+    if let Some(dir) = crate::identity::initial_data_dir() {
+        return Some(dir.join("storage.json"));
+    }
     #[cfg(windows)]
     {
-        let roaming = std::env::var_os("APPDATA")
-            .map(std::path::PathBuf::from)
-            .map(|dir| dir.join("com.henjicc.sayit.nshbeta").join("storage.json"));
         let local = std::env::var_os("LOCALAPPDATA")
             .map(std::path::PathBuf::from)
-            .map(|dir| dir.join("com.henjicc.sayit.nshbeta").join("storage.json"));
-        if let Some(path) = roaming.as_ref().filter(|path| path.is_file()) {
-            return Some(path.clone());
+            .map(|dir| dir.join(crate::identity::PRODUCT_ID).join("storage.json"));
+        let roaming = std::env::var_os("APPDATA")
+            .map(std::path::PathBuf::from)
+            .map(|dir| dir.join(crate::identity::PRODUCT_ID).join("storage.json"));
+        if crate::identity::IS_BETA {
+            if let Some(path) = roaming.as_ref().filter(|path| path.is_file()) {
+                return Some(path.clone());
+            }
+            return local.or(roaming);
         }
         return local.or(roaming);
     }
@@ -698,7 +861,7 @@ fn beta_storage_path() -> Option<std::path::PathBuf> {
             .map(|dir| {
                 dir.join("Library")
                     .join("Application Support")
-                    .join("com.henjicc.sayit.nshbeta")
+                    .join(crate::identity::PRODUCT_ID)
                     .join("storage.json")
             });
     }
@@ -738,6 +901,34 @@ mod storage_guard_tests {
         });
         std::fs::write(&path, serde_json::to_vec(&valid).unwrap()).unwrap();
         assert!(inspect_storage_preferences(&path).unwrap().is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_storage_item_atomic_preserves_other_keys_and_rejects_corrupt_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "sayit-nsh-storage-atomic-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("storage.json");
+
+        write_storage_item_atomic(&path, "marker", "v1").unwrap();
+        let mut prefs = Preferences::default();
+        prefs.polish = true;
+        let encoded = serde_json::to_string(&prefs).unwrap();
+        write_storage_item_atomic(&path, "preferences", &encoded).unwrap();
+
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["marker"], "v1");
+        let reloaded = inspect_storage_preferences(&path).unwrap().unwrap();
+        assert!(reloaded.polish);
+
+        // 损坏文件绝不静默覆盖
+        std::fs::write(&path, b"{corrupt").unwrap();
+        assert!(write_storage_item_atomic(&path, "preferences", &encoded).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

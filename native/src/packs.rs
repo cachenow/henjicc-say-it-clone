@@ -463,48 +463,148 @@ impl ExtraPack {
     }
 }
 
-pub fn installed_extra_packs() -> Vec<ExtraPack> {
-    let mut out = Vec::new();
-    let Some(root) = model_packs_root() else {
-        return out;
+fn is_beta_data_dir(root: &Path) -> bool {
+    if crate::identity::IS_BETA {
+        return true;
+    }
+    root.join(".sayit-nsh-beta-root.json").is_file()
+        || root.components().any(|comp| {
+            matches!(comp, Component::Normal(seg) if {
+                let s = seg.to_string_lossy();
+                s.eq_ignore_ascii_case("com.henjicc.sayit.nshbeta")
+                    || s.eq_ignore_ascii_case("SayItBetaData")
+            })
+        })
+}
+
+fn is_formal_model_pack_plugin_dir(dir: &Path, expected_id: &str) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
     };
-    let Ok(entries) = fs::read_dir(&root) else {
-        return out;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    let Ok(bytes) = fs::read(dir.join("manifest.json")) else {
+        return false;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if !name.ends_with(".manifest.json") {
-            continue;
-        }
-        let Ok(bytes) = fs::read(&path) else {
-            continue;
-        };
-        let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes) else {
-            continue;
-        };
-        if Pack::ALL.into_iter().any(|p| p.manifest().id == manifest.id) {
-            continue;
-        }
-        let dir = root.join(format!("{}-{}", manifest.id, manifest.version));
-        let complete = manifest.data.files.iter().all(|f| {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    val.pointer("/runtime/kind").and_then(serde_json::Value::as_str) == Some("model-pack")
+        && val.get("id").and_then(serde_json::Value::as_str) == Some(expected_id)
+}
+
+fn extra_pack_dir_complete(manifest: &Manifest, dir: &Path) -> bool {
+    !is_dir_marked_corrupt(dir)
+        && !manifest.data.files.is_empty()
+        && manifest.data.files.iter().all(|f| {
             safe_model_file_path(&f.path).is_some_and(|rel| {
                 dir.join(rel)
                     .metadata()
                     .is_ok_and(|m| m.is_file() && m.len() == f.size_bytes)
             })
-        });
-        if complete {
-            out.push(ExtraPack { manifest, dir });
+        })
+}
+
+fn installed_extra_packs_in(data_root: &Path) -> Vec<ExtraPack> {
+    let mut out = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+
+    // 1. 优先发现原生受管目录 `<data_root>/model-packs/` 中的额外模型包。
+    let packs_root = data_root.join("model-packs");
+    if let Ok(entries) = fs::read_dir(&packs_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !name.ends_with(".manifest.json") {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes) else {
+                continue;
+            };
+            if Pack::ALL.into_iter().any(|p| p.manifest().id == manifest.id) {
+                continue;
+            }
+            let dir = packs_root.join(format!("{}-{}", manifest.id, manifest.version));
+            if extra_pack_dir_complete(&manifest, &dir) && seen_ids.insert(manifest.id.clone()) {
+                out.push(ExtraPack { manifest, dir });
+            }
         }
     }
+
+    // 2. 透明发现正式版布局 `<data_root>/plugins/<id>/manifest.json` + `<data_root>/models/<id>/`（或内嵌权重）。
+    let plugins_root = data_root.join("plugins");
+    let formal_models = data_root.join("models");
+    if let Ok(entries) = fs::read_dir(&plugins_root) {
+        for entry in entries.flatten() {
+            let plugin_dir = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            if entry
+                .file_name()
+                .to_str()
+                .is_none_or(|n| n.starts_with('.'))
+            {
+                continue;
+            }
+            let manifest_path = plugin_dir.join("manifest.json");
+            let Ok(bytes) = fs::read(&manifest_path) else {
+                continue;
+            };
+            let Ok(raw_val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                continue;
+            };
+            if raw_val
+                .pointer("/runtime/kind")
+                .and_then(serde_json::Value::as_str)
+                != Some("model-pack")
+                || !raw_val.get("modelPack").is_some_and(serde_json::Value::is_object)
+            {
+                continue;
+            }
+            let Ok(manifest) = serde_json::from_value::<Manifest>(raw_val) else {
+                continue;
+            };
+            if !is_safe_pack_segment(&manifest.id)
+                || Pack::ALL.into_iter().any(|p| p.manifest().id == manifest.id)
+                || manifest.data.engine == "ppocr-mnn"
+                || manifest.id == "official.ppocr-mnn"
+                || seen_ids.contains(&manifest.id)
+            {
+                continue;
+            }
+            let weight_dir = [formal_models.join(&manifest.id), plugin_dir.clone()]
+                .into_iter()
+                .find(|dir| dir.is_dir() && extra_pack_dir_complete(&manifest, dir));
+            if let Some(dir) = weight_dir
+                && seen_ids.insert(manifest.id.clone())
+            {
+                out.push(ExtraPack { manifest, dir });
+            }
+        }
+    }
+
     out.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
     out
+}
+
+pub fn installed_extra_packs() -> Vec<ExtraPack> {
+    let Some(data_root) = crate::settings_ext::cached_effective_data_dir() else {
+        return Vec::new();
+    };
+    installed_extra_packs_in(&data_root)
 }
 
 pub fn find_installed_extra_pack(id: &str) -> Option<ExtraPack> {
@@ -609,29 +709,61 @@ impl Pack {
         model_packs_root().map(|r| r.join(format!(".part-{}-{version}", self.source().0)))
     }
     pub fn partial_bytes_for(self, manifest: &Manifest) -> u64 {
-        let Some(stage) = self.stage_dir_for(&manifest.version) else {
-            return 0;
-        };
-        if !stage.is_dir() {
-            return 0;
-        }
-        let mut bytes = 0u64;
-        for entry in &manifest.data.files {
-            let dest = stage.join(&entry.path);
-            if dest
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.len() == entry.size_bytes)
-            {
-                bytes = bytes.saturating_add(entry.size_bytes);
-                continue;
+        if let Some(stage) = self.stage_dir_for(&manifest.version)
+            && stage.is_dir()
+        {
+            let mut bytes = 0u64;
+            for entry in &manifest.data.files {
+                let dest = stage.join(&entry.path);
+                if dest
+                    .metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() == entry.size_bytes)
+                {
+                    bytes = bytes.saturating_add(entry.size_bytes);
+                    continue;
+                }
+                if let Ok(meta) = fs::metadata(partial_path(&dest))
+                    && meta.is_file()
+                {
+                    bytes = bytes.saturating_add(meta.len().min(entry.size_bytes));
+                }
             }
-            if let Ok(meta) = fs::metadata(partial_path(&dest))
-                && meta.is_file()
-            {
-                bytes = bytes.saturating_add(meta.len().min(entry.size_bytes));
+            if bytes > 0 {
+                return bytes;
             }
         }
-        bytes
+        if let Some(data_root) = crate::settings_ext::cached_effective_data_dir() {
+            let formal_dir = data_root.join("models").join(&manifest.id);
+            if formal_dir.is_dir() {
+                let total: u64 = manifest.data.files.iter().map(|f| f.size_bytes).sum();
+                let mut ready = 0u64;
+                let mut part = 0u64;
+                let mut has_part = false;
+                for entry in &manifest.data.files {
+                    let Some(rel) = safe_model_file_path(&entry.path) else {
+                        continue;
+                    };
+                    let dest = formal_dir.join(rel);
+                    if dest
+                        .metadata()
+                        .is_ok_and(|m| m.is_file() && m.len() == entry.size_bytes)
+                    {
+                        ready = ready.saturating_add(entry.size_bytes);
+                        continue;
+                    }
+                    if let Ok(meta) = fs::metadata(partial_path(&dest))
+                        && meta.is_file()
+                    {
+                        has_part = true;
+                        part = part.saturating_add(meta.len().min(entry.size_bytes));
+                    }
+                }
+                if ready < total && (has_part || ready > 0) {
+                    return ready.saturating_add(part).min(total);
+                }
+            }
+        }
+        0
     }
     pub fn partial_bytes(self, p: &Preferences) -> u64 {
         self.partial_bytes_for(&self.manifest_for(p))
@@ -650,25 +782,39 @@ impl Pack {
         dir_bytes_no_symlink(&stage)
     }
     pub fn clear_partial(self, p: &Preferences) {
-        let Some(root) = model_packs_root() else {
-            return;
-        };
-        let prefix = format!(".part-{}-", self.source().0);
-        let expected_id = self.manifest().id.as_str();
-        if let Ok(entries) = fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir()
-                    && entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|n| pack_dir_matches(&path, n, &prefix, expected_id))
-                {
-                    let _ = fs::remove_dir_all(path);
+        if let Some(root) = model_packs_root() {
+            let prefix = format!(".part-{}-", self.source().0);
+            let expected_id = self.manifest().id.as_str();
+            if let Ok(entries) = fs::read_dir(&root) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir()
+                        && entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|n| pack_dir_matches(&path, n, &prefix, expected_id))
+                    {
+                        let _ = fs::remove_dir_all(path);
+                    }
                 }
             }
         }
-        let _ = p;
+        if let Some(data_root) = crate::settings_ext::cached_effective_data_dir()
+            && !is_beta_data_dir(&data_root)
+        {
+            let formal_dir = data_root.join("models").join(&self.manifest().id);
+            if formal_dir.is_dir() {
+                let manifest = self.manifest_for(p);
+                for entry in &manifest.data.files {
+                    if let Some(rel) = safe_model_file_path(&entry.path) {
+                        let part = partial_path(&formal_dir.join(rel));
+                        if part.is_file() {
+                            let _ = fs::remove_file(part);
+                        }
+                    }
+                }
+            }
+        }
     }
     pub fn size(self) -> u64 {
         self.manifest()
@@ -691,36 +837,86 @@ impl Pack {
                     && file.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
             })
     }
-    fn beta_manifest_path(self) -> Option<PathBuf> {
-        model_packs_root().map(|root| root.join(format!("{}.manifest.json", self.source().0)))
+    fn beta_manifest_path_in(self, data_root: &Path) -> PathBuf {
+        data_root
+            .join("model-packs")
+            .join(format!("{}.manifest.json", self.source().0))
     }
-    fn beta_manifest(self) -> Option<Manifest> {
-        let root = model_packs_root()?;
-        let path = self.beta_manifest_path()?;
+    fn beta_manifest_path(self) -> Option<PathBuf> {
+        crate::settings_ext::cached_effective_data_dir()
+            .map(|root| self.beta_manifest_path_in(&root))
+    }
+    fn beta_manifest_in(self, data_root: &Path) -> Option<Manifest> {
+        let packs_root = data_root.join("model-packs");
+        let path = self.beta_manifest_path_in(data_root);
         let bytes = fs::read(path).ok()?;
         let manifest = serde_json::from_slice::<Manifest>(&bytes).ok()?;
         (self.validate_manifest(&manifest)
-            && self.complete_with(&manifest, &self.installed_with(&manifest, &root)))
+            && self.complete_with(&manifest, &self.installed_with(&manifest, &packs_root)))
         .then_some(manifest)
     }
-    fn external_manifest(self, p: &Preferences) -> Option<Manifest> {
+    fn beta_manifest(self) -> Option<Manifest> {
+        let data_root = crate::settings_ext::cached_effective_data_dir()?;
+        self.beta_manifest_in(&data_root)
+    }
+    fn external_manifest_in(self, p: &Preferences, data_root: Option<&Path>) -> Option<Manifest> {
+        // 1. 优先检查有效数据根目录下的正式版清单 `<data_root>/plugins/<pack_id>/manifest.json`（需对应权重已就绪，避免未下载旧清单覆盖内置下载地址）。
+        if let Some(root) = data_root {
+            let formal_manifest_path = root
+                .join("plugins")
+                .join(&self.manifest().id)
+                .join("manifest.json");
+            if let Ok(bytes) = fs::read(&formal_manifest_path)
+                && let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes)
+                && self.validate_manifest(&manifest)
+            {
+                let weight_candidates = [
+                    root.join("models").join(&manifest.id),
+                    root.join("models").join(self.source().0),
+                    root.join("plugins").join(&manifest.id),
+                ];
+                if weight_candidates
+                    .iter()
+                    .any(|dir| dir.is_dir() && self.complete_with(&manifest, dir))
+                {
+                    return Some(manifest);
+                }
+            }
+        }
+        // 2. 兼容用户显式指定 `Preferences.models` 外部目录旁的 `plugins/<pack_id>/manifest.json`（需对应权重已就绪，避免未下载旧清单覆盖内置下载地址）。
         let root = engine::model_root(p);
-        let path = root
-            .parent()?
-            .join("plugins")
-            .join(self.manifest().id.clone())
-            .join("manifest.json");
-        let bytes = fs::read(path).ok()?;
+        let plugin_dir = root.parent()?.join("plugins").join(&self.manifest().id);
+        let bytes = fs::read(plugin_dir.join("manifest.json")).ok()?;
         let manifest = serde_json::from_slice::<Manifest>(&bytes).ok()?;
-        self.validate_manifest(&manifest).then_some(manifest)
+        if !self.validate_manifest(&manifest) {
+            return None;
+        }
+        let weight_candidates = [
+            root.join(&manifest.id),
+            root.join(self.source().0),
+            plugin_dir,
+        ];
+        weight_candidates
+            .iter()
+            .any(|dir| dir.is_dir() && self.complete_with(&manifest, dir))
+            .then_some(manifest)
+    }
+    fn external_manifest(self, p: &Preferences) -> Option<Manifest> {
+        let data_root = crate::settings_ext::cached_effective_data_dir();
+        self.external_manifest_in(p, data_root.as_deref())
     }
     pub fn has_external_manifest(self, p: &Preferences) -> bool {
         self.beta_manifest().is_none() && self.external_manifest(p).is_some()
     }
-    pub fn manifest_for(self, p: &Preferences) -> Manifest {
-        self.beta_manifest()
-            .or_else(|| self.external_manifest(p))
+    fn manifest_for_in(self, p: &Preferences, data_root: Option<&Path>) -> Manifest {
+        data_root
+            .and_then(|root| self.beta_manifest_in(root))
+            .or_else(|| self.external_manifest_in(p, data_root))
             .unwrap_or_else(|| self.manifest().clone())
+    }
+    pub fn manifest_for(self, p: &Preferences) -> Manifest {
+        let data_root = crate::settings_ext::cached_effective_data_dir();
+        self.manifest_for_in(p, data_root.as_deref())
     }
     pub fn size_for(self, p: &Preferences) -> u64 {
         self.manifest_for(p)
@@ -758,37 +954,64 @@ impl Pack {
                 .is_ok_and(|actual| actual.eq_ignore_ascii_case(&entry.sha256))
         })
     }
-    fn candidates(self, p: &Preferences) -> Vec<PathBuf> {
-        let mut dirs = Vec::with_capacity(4);
-        if let Some(root) = crate::settings_ext::cached_effective_data_dir() {
-            let packs_dir = root.join("model-packs");
-            let active = self.installed_with(&self.manifest_for(p), &packs_dir);
-            dirs.push(active.clone());
-            let builtin = self.installed(&packs_dir);
-            if builtin != active {
-                dirs.push(builtin);
+    fn candidates_in(self, p: &Preferences, data_root: Option<&Path>) -> Vec<PathBuf> {
+        let mut dirs = Vec::with_capacity(7);
+        let push_unique = |list: &mut Vec<PathBuf>, candidate: PathBuf| {
+            if !list.contains(&candidate) {
+                list.push(candidate);
             }
+        };
+        if let Some(root) = data_root {
+            let packs_dir = root.join("model-packs");
+            let active = self.installed_with(&self.manifest_for_in(p, Some(root)), &packs_dir);
+            push_unique(&mut dirs, active);
+            push_unique(&mut dirs, self.installed(&packs_dir));
+            // 透明回退正式版 `<data_root>/models/<pack_id>`、`<data_root>/models/<slug>` 与内嵌 `<data_root>/plugins/<pack_id>`。
+            push_unique(&mut dirs, root.join("models").join(self.manifest().id.as_str()));
+            push_unique(&mut dirs, root.join("models").join(self.source().0));
+            push_unique(&mut dirs, root.join("plugins").join(self.manifest().id.as_str()));
         }
         let root = engine::model_root(p);
-        dirs.push(root.join(self.source().0));
-        dirs.push(root.join(self.manifest().id.as_str()));
+        push_unique(&mut dirs, root.join(self.source().0));
+        push_unique(&mut dirs, root.join(self.manifest().id.as_str()));
         dirs
     }
-    /// 只有清单中的全部权重都存在且大小匹配时才算已下载。
-    pub fn directory_present(self, p: &Preferences) -> bool {
-        let manifest = self.manifest_for(p);
-        self.candidates(p)
+    fn candidates(self, p: &Preferences) -> Vec<PathBuf> {
+        let data_root = crate::settings_ext::cached_effective_data_dir();
+        self.candidates_in(p, data_root.as_deref())
+    }
+    fn directory_present_in(self, p: &Preferences, data_root: Option<&Path>) -> bool {
+        let manifest = self.manifest_for_in(p, data_root);
+        self.candidates_in(p, data_root)
             .iter()
             .any(|dir| dir.is_dir() && self.complete_with(&manifest, dir))
     }
-    pub fn dir(self, p: &Preferences) -> PathBuf {
-        let manifest = self.manifest_for(p);
-        for dir in self.candidates(p) {
-            if self.complete_with(&manifest, &dir) {
-                return dir;
+    /// 只有清单中的全部权重都存在且大小匹配时才算已下载。
+    pub fn directory_present(self, p: &Preferences) -> bool {
+        let data_root = crate::settings_ext::cached_effective_data_dir();
+        self.directory_present_in(p, data_root.as_deref())
+    }
+    fn dir_in(self, p: &Preferences, data_root: Option<&Path>) -> PathBuf {
+        let manifest = self.manifest_for_in(p, data_root);
+        let candidates = self.candidates_in(p, data_root);
+        for dir in &candidates {
+            if self.complete_with(&manifest, dir) {
+                return dir.clone();
+            }
+        }
+        // 兼容正式版旧 4B 整理模型目录（文件名为 legacy gguf）
+        if self == Self::Text(Polish::Balanced) {
+            for dir in &candidates {
+                if dir.join("sayit-polish-4b-intent-Q4_K_M.gguf").is_file() {
+                    return dir.clone();
+                }
             }
         }
         engine::model_root(p).join(self.source().0)
+    }
+    pub fn dir(self, p: &Preferences) -> PathBuf {
+        let data_root = crate::settings_ext::cached_effective_data_dir();
+        self.dir_in(p, data_root.as_deref())
     }
     pub fn status(self, models: engine::Models) -> Model {
         let ready = match self {
@@ -803,21 +1026,27 @@ impl Pack {
         }
     }
 
-    /// 卸载本地模型包：全程挂起该包的驻留调度并同步释放常驻句柄与进程，仅移除测试版受管 `model-packs` 目录（严禁删除正式版或外部共享目录权重）。
-    pub fn uninstall(self, p: &Preferences) -> Result<(), String> {
-        let _write_guard = crate::settings_ext::try_enter_data_write()?;
-        let _suspend = crate::engine::residency::suspend_pack_blocking(&self.manifest().id);
+    fn uninstall_in(self, p: &Preferences, data_root: Option<&Path>) -> Result<(), String> {
+        let Some(data_root) = data_root else {
+            return Err("无法定位本地模型目录".into());
+        };
+        let beta_mode = is_beta_data_dir(data_root);
+        let packs_root = data_root.join("model-packs");
+        let allowed_packs = (!beta_mode || !is_production_model_dir(&packs_root))
+            .then(|| fs::canonicalize(&packs_root).ok())
+            .flatten()
+            .filter(|r| !beta_mode || !is_production_model_dir(r));
+        let allowed_formal_models = (!beta_mode)
+            .then(|| fs::canonicalize(data_root.join("models")).ok())
+            .flatten();
+        let allowed_formal_plugins = (!beta_mode)
+            .then(|| fs::canonicalize(data_root.join("plugins")).ok())
+            .flatten();
+
         let mut removed = false;
         let mut skipped_external = false;
-        let packs_root = model_packs_root().filter(|r| !is_production_model_dir(r));
-        let allowed_root = packs_root
-            .as_ref()
-            .and_then(|r| fs::canonicalize(r).ok())
-            .filter(|r| !is_production_model_dir(r));
-        let mut targets = self.candidates(p);
-        if let Some(pr) = packs_root.as_ref()
-            && let Ok(entries) = fs::read_dir(pr)
-        {
+        let mut targets = self.candidates_in(p, Some(data_root));
+        if let Ok(entries) = fs::read_dir(&packs_root) {
             let prefix = format!("{}-", self.source().0);
             let expected_id = self.manifest().id.as_str();
             for entry in entries.flatten() {
@@ -833,19 +1062,30 @@ impl Pack {
                 }
             }
         }
+        let expected_id = self.manifest().id.as_str();
         for candidate in targets {
-            if !candidate.is_dir() {
+            let Ok(meta) = fs::symlink_metadata(&candidate) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
                 continue;
             }
             let Ok(canon) = fs::canonicalize(&candidate) else {
                 continue;
             };
-            let safe = allowed_root
+            let in_managed_packs = allowed_packs
                 .as_ref()
                 .is_some_and(|root| canon.starts_with(root) && canon != *root)
-                && !is_production_model_dir(&candidate)
-                && !is_production_model_dir(&canon);
-            if !safe {
+                && (!beta_mode
+                    || (!is_production_model_dir(&candidate) && !is_production_model_dir(&canon)));
+            let in_own_formal_models = allowed_formal_models
+                .as_ref()
+                .is_some_and(|root| canon.starts_with(root) && canon != *root);
+            let in_own_formal_plugins = allowed_formal_plugins
+                .as_ref()
+                .is_some_and(|root| canon.starts_with(root) && canon != *root)
+                && is_formal_model_pack_plugin_dir(&canon, expected_id);
+            if !(in_managed_packs || in_own_formal_models || in_own_formal_plugins) {
                 skipped_external = true;
                 continue;
             }
@@ -861,11 +1101,20 @@ impl Pack {
             }
             return Err("未找到可卸载的本地模型目录".into());
         }
-        if let Some(mpath) = self.beta_manifest_path()
-            && mpath.is_file()
-        {
+        let mpath = self.beta_manifest_path_in(data_root);
+        if mpath.is_file() {
             let _ = fs::remove_file(mpath);
         }
+        Ok(())
+    }
+
+    /// 卸载本地模型包：全程挂起该包的驻留调度并同步释放常驻句柄与进程；
+    /// 仅移除当前有效数据目录受管的模型目录（测试版下严禁删除正式版或外部共享目录权重）。
+    pub fn uninstall(self, p: &Preferences) -> Result<(), String> {
+        let _write_guard = crate::settings_ext::try_enter_data_write()?;
+        let _suspend = crate::engine::residency::suspend_pack_blocking(&self.manifest().id);
+        let data_root = crate::settings_ext::cached_effective_data_dir();
+        self.uninstall_in(p, data_root.as_deref())?;
         self.clear_partial(p);
         Ok(())
     }
@@ -925,8 +1174,8 @@ fn clear_dir_corrupt(dir: &Path) {
 
 fn is_production_model_dir(path: &Path) -> bool {
     let check_one = |p: &Path| {
-        crate::settings_ext::touches_production_dir(p)
-            || crate::settings_ext::has_production_artifacts(p)
+        crate::settings_ext::path_is_production_dir(p)
+            || crate::settings_ext::dir_has_production_artifacts(p)
     };
     if check_one(path) {
         return true;
@@ -1076,67 +1325,38 @@ pub fn verify_installed_hashes(p: &Preferences) -> Vec<(Pack, String)> {
     problems
 }
 
-/// 核验所有非内置（扩展目录 / 离线导入）模型包已安装权重的 SHA256。
-pub fn verify_installed_extra_hashes() -> Vec<(String, String, String)> {
+/// 核验所有非内置（扩展目录 / 离线导入 / 正式版目录）模型包已安装权重的 SHA256。
+fn verify_installed_extra_hashes_in(data_root: &Path) -> Vec<(String, String, String)> {
     let mut problems = Vec::new();
-    let Some(root) = model_packs_root() else {
-        return problems;
-    };
-    let Ok(entries) = fs::read_dir(&root) else {
-        return problems;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(fname) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let Some(pack_id) = fname.strip_suffix(".manifest.json") else {
-            continue;
-        };
-        if Pack::ALL.into_iter().any(|p| p.manifest().id == pack_id) {
-            continue;
-        }
-        let Ok(raw) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(manifest) = serde_json::from_str::<Manifest>(&raw) else {
-            continue;
-        };
-        let dir = root.join(format!("{}-{}", manifest.id, manifest.version));
-        if !dir.is_dir() {
-            continue;
-        }
-        let label = if manifest.name.trim().is_empty() {
-            manifest.id.clone()
-        } else {
-            manifest.name.clone()
-        };
-        for file_entry in &manifest.data.files {
+    for pack in installed_extra_packs_in(data_root) {
+        let label = pack.display_name();
+        let mut corrupt = false;
+        for file_entry in &pack.manifest.data.files {
             let Some(rel) = safe_model_file_path(&file_entry.path) else {
+                corrupt = true;
                 problems.push((
-                    manifest.id.clone(),
+                    pack.manifest.id.clone(),
                     label.clone(),
                     format!("{} 路径不合法", file_entry.path),
                 ));
                 break;
             };
-            let file_path = dir.join(rel);
+            let file_path = pack.dir.join(rel);
             match file_sha256_cached(&file_path) {
                 Ok(actual) if actual.eq_ignore_ascii_case(&file_entry.sha256) => {}
                 Ok(_) => {
+                    corrupt = true;
                     problems.push((
-                        manifest.id.clone(),
+                        pack.manifest.id.clone(),
                         label.clone(),
                         format!("{} 校验和不一致，请重新下载", file_entry.path),
                     ));
                     break;
                 }
                 Err(e) => {
+                    corrupt = true;
                     problems.push((
-                        manifest.id.clone(),
+                        pack.manifest.id.clone(),
                         label.clone(),
                         format!("校验 {} 失败：{e}", file_entry.path),
                     ));
@@ -1144,8 +1364,20 @@ pub fn verify_installed_extra_hashes() -> Vec<(String, String, String)> {
                 }
             }
         }
+        if corrupt {
+            mark_dir_corrupt(&pack.dir);
+        } else {
+            clear_dir_corrupt(&pack.dir);
+        }
     }
     problems
+}
+
+pub fn verify_installed_extra_hashes() -> Vec<(String, String, String)> {
+    let Some(data_root) = crate::settings_ext::cached_effective_data_dir() else {
+        return Vec::new();
+    };
+    verify_installed_extra_hashes_in(&data_root)
 }
 
 fn is_forbidden_v4(v4: std::net::Ipv4Addr) -> bool {
@@ -1969,31 +2201,69 @@ impl Manager {
         }
         let _suspend = crate::engine::residency::suspend_pack_blocking(id);
         let _write_guard = crate::settings_ext::try_enter_data_write()?;
-        let root = model_packs_root().ok_or("无法定位模型目录")?;
-        let canon_root = fs::canonicalize(&root).map_err(|e| e.to_string())?;
-        let prefix = format!("{id}-");
-        let part_prefix = format!(".part-{id}-");
-        if let Ok(entries) = fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let name = entry.file_name();
-                let Some(s) = name.to_str() else { continue };
-                if path.is_dir()
-                    && (pack_dir_matches(&path, s, &prefix, id)
-                        || pack_dir_matches(&path, s, &part_prefix, id))
-                    && fs::canonicalize(&path)
-                        .is_ok_and(|c| c.starts_with(&canon_root) && c != canon_root)
-                {
-                    fs::remove_dir_all(&path)
-                        .map_err(|e| format!("卸载模型目录失败（可能仍被占用）：{e}"))?;
+        let data_root =
+            crate::settings_ext::cached_effective_data_dir().ok_or("无法定位模型目录")?;
+        let root = data_root.join("model-packs");
+        if root.is_dir() {
+            let canon_root = fs::canonicalize(&root).map_err(|e| e.to_string())?;
+            let prefix = format!("{id}-");
+            let part_prefix = format!(".part-{id}-");
+            if let Ok(entries) = fs::read_dir(&root) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let name = entry.file_name();
+                    let Some(s) = name.to_str() else { continue };
+                    if path.is_dir()
+                        && (pack_dir_matches(&path, s, &prefix, id)
+                            || pack_dir_matches(&path, s, &part_prefix, id))
+                        && fs::canonicalize(&path)
+                            .is_ok_and(|c| c.starts_with(&canon_root) && c != canon_root)
+                    {
+                        fs::remove_dir_all(&path)
+                            .map_err(|e| format!("卸载模型目录失败（可能仍被占用）：{e}"))?;
+                    }
                 }
             }
+            let mpath = root.join(format!("{id}.manifest.json"));
+            if mpath.is_file()
+                && fs::canonicalize(&mpath).is_ok_and(|c| c.starts_with(&canon_root))
+            {
+                fs::remove_file(&mpath).map_err(|e| format!("移除模型清单失败：{e}"))?;
+            }
         }
-        let mpath = root.join(format!("{id}.manifest.json"));
-        if mpath.is_file()
-            && fs::canonicalize(&mpath).is_ok_and(|c| c.starts_with(&canon_root))
-        {
-            fs::remove_file(&mpath).map_err(|e| format!("移除模型清单失败：{e}"))?;
+        if !is_beta_data_dir(&data_root) {
+            let formal_models = data_root.join("models");
+            let formal_model_dir = formal_models.join(id);
+            if let Ok(meta) = fs::symlink_metadata(&formal_model_dir)
+                && !meta.file_type().is_symlink()
+                && meta.is_dir()
+                && let (Ok(canon_models), Ok(canon_target)) = (
+                    fs::canonicalize(&formal_models),
+                    fs::canonicalize(&formal_model_dir),
+                )
+                && canon_target.starts_with(&canon_models)
+                && canon_target != canon_models
+            {
+                fs::remove_dir_all(&canon_target)
+                    .map_err(|e| format!("卸载正式版模型目录失败（可能仍被占用）：{e}"))?;
+                clear_dir_corrupt(&formal_model_dir);
+                clear_dir_corrupt(&canon_target);
+            }
+            let formal_plugins = data_root.join("plugins");
+            let formal_plugin_dir = formal_plugins.join(id);
+            if is_formal_model_pack_plugin_dir(&formal_plugin_dir, id)
+                && let (Ok(canon_plugins), Ok(canon_target)) = (
+                    fs::canonicalize(&formal_plugins),
+                    fs::canonicalize(&formal_plugin_dir),
+                )
+                && canon_target.starts_with(&canon_plugins)
+                && canon_target != canon_plugins
+            {
+                fs::remove_dir_all(&canon_target)
+                    .map_err(|e| format!("卸载正式版模型包清单失败：{e}"))?;
+                clear_dir_corrupt(&formal_plugin_dir);
+                clear_dir_corrupt(&canon_target);
+            }
         }
         Ok(())
     }
@@ -2242,7 +2512,8 @@ fn install(
 ) -> Result<TransferOutcome, String> {
     let pack = job.pack;
     let _write_guard = crate::settings_ext::try_enter_data_write()?;
-    let root = model_packs_root().ok_or("无法定位测试版数据目录")?;
+    let data_root = crate::settings_ext::cached_effective_data_dir().ok_or("无法定位数据目录")?;
+    let root = data_root.join("model-packs");
     let mut _suspend = None;
     let (manifest, raw_manifest_json): (Manifest, Option<String>) = if let Some((m, raw)) =
         job.verified
@@ -2280,6 +2551,9 @@ fn install(
     let stage = root.join(format!(".part-{}-{}", pack.source().0, manifest.version));
     fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
     seed_stage_from_existing(&manifest, &dest, &stage);
+    // 复用正式版 `<data_root>/models/<pack_id>` 中未变更的已校验权重，避免重复下载数 GB。
+    seed_stage_from_existing(&manifest, &data_root.join("models").join(&manifest.id), &stage);
+    seed_stage_from_existing(&manifest, &data_root.join("models").join(pack.source().0), &stage);
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -2328,6 +2602,27 @@ fn install(
                         }
                     }
                 }
+                // 非测试版原地运行时，安装/更新成功后回收同数据根下已被覆盖的旧正式版权重目录，避免磁盘双份占用。
+                if !is_beta_data_dir(&data_root) {
+                    for old_formal in [
+                        data_root.join("models").join(expected_id),
+                        data_root.join("models").join(pack.source().0),
+                    ] {
+                        if let Ok(meta) = fs::symlink_metadata(&old_formal)
+                            && !meta.file_type().is_symlink()
+                            && meta.is_dir()
+                            && old_formal != dest
+                        {
+                            clear_dir_corrupt(&old_formal);
+                            let _ = fs::remove_dir_all(&old_formal);
+                        }
+                    }
+                    let old_plugin_dir = data_root.join("plugins").join(expected_id);
+                    if is_formal_model_pack_plugin_dir(&old_plugin_dir, expected_id) {
+                        clear_dir_corrupt(&old_plugin_dir);
+                        let _ = fs::remove_dir_all(&old_plugin_dir);
+                    }
+                }
             }
             Ok(outcome)
         });
@@ -2344,7 +2639,11 @@ fn install_extra_manifest(
     report: mpsc::UnboundedSender<(u64, u64)>,
 ) -> Result<TransferOutcome, String> {
     let _write_guard = crate::settings_ext::try_enter_data_write()?;
-    let root = model_packs_root().ok_or("无法定位测试版数据目录")?;
+    let root = model_packs_root().ok_or(if crate::identity::IS_BETA {
+        "无法定位测试版数据目录"
+    } else {
+        "无法定位数据目录"
+    })?;
     let dest = root.join(format!("{}-{}", manifest.id, manifest.version));
     validate_manifest_entries(&manifest, Some(&dest))?;
     fs::create_dir_all(&root).map_err(|e| e.to_string())?;
@@ -2687,6 +2986,9 @@ mod tests {
         let pack = Pack::Text(Polish::Balanced);
         assert_eq!(pack.manifest_for(&prefs).version, "2.3.0");
         assert_eq!(pack.dir(&prefs), dir);
+        // 缺少对应权重文件时，外部残留 manifest.json 不得覆盖内置清单
+        fs::remove_file(dir.join("model.gguf")).unwrap();
+        assert_eq!(pack.manifest_for(&prefs).version, pack.manifest().version);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2884,5 +3186,168 @@ mod tests {
         assert!(!is_dir_marked_corrupt(&dir));
         assert!(pack.complete_with(manifest, &dir));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn formal_models_and_plugins_layout_is_discovered_and_uninstalled_safely() {
+        let root = std::env::temp_dir().join(format!("sayit-formal-packs-{}", uuid::Uuid::new_v4()));
+        let pack = Pack::Punctuation;
+        let id = pack.manifest().id.clone();
+
+        // 1. 仅存在正式版 `<root>/plugins/<id>/manifest.json` + `<root>/models/<id>/` 时透明识别，无需设置 Preferences.models
+        let formal_model_dir = root.join("models").join(&id);
+        let formal_plugin_dir = root.join("plugins").join(&id);
+        fs::create_dir_all(&formal_model_dir).unwrap();
+        fs::create_dir_all(&formal_plugin_dir).unwrap();
+        let weight_bytes = b"formal-punct-weights";
+        let weight_hash = {
+            let mut hasher = Sha256::new();
+            hasher.update(weight_bytes);
+            hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        fs::write(formal_model_dir.join("model.onnx"), weight_bytes).unwrap();
+        fs::write(
+            formal_plugin_dir.join("manifest.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id": id,
+                "name": pack.manifest().name,
+                "version": "2.4.0",
+                "runtime": { "kind": "model-pack" },
+                "models": [],
+                "modelPack": {
+                    "engine": pack.manifest().data.engine,
+                    "params": pack.manifest().data.params,
+                    "files": [{
+                        "path": "model.onnx",
+                        "sizeBytes": weight_bytes.len() as u64,
+                        "sha256": weight_hash,
+                        "download": { "url": "" }
+                    }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let prefs = Preferences::default();
+        assert!(pack.directory_present_in(&prefs, Some(&root)));
+        assert_eq!(pack.manifest_for_in(&prefs, Some(&root)).version, "2.4.0");
+        assert_eq!(pack.dir_in(&prefs, Some(&root)), formal_model_dir);
+
+        // 2. `<root>/model-packs/` 中的原生下载优先于正式版 `<root>/models/`
+        let native_dir = root.join("model-packs").join(format!("{}-2.5.0", pack.source().0));
+        fs::create_dir_all(&native_dir).unwrap();
+        fs::write(native_dir.join("model.onnx"), weight_bytes).unwrap();
+        fs::write(
+            pack.beta_manifest_path_in(&root),
+            serde_json::to_vec(&serde_json::json!({
+                "id": id,
+                "name": pack.manifest().name,
+                "version": "2.5.0",
+                "models": [],
+                "modelPack": {
+                    "engine": pack.manifest().data.engine,
+                    "params": pack.manifest().data.params,
+                    "files": [{
+                        "path": "model.onnx",
+                        "sizeBytes": weight_bytes.len() as u64,
+                        "sha256": weight_hash,
+                        "download": { "url": "" }
+                    }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pack.manifest_for_in(&prefs, Some(&root)).version, "2.5.0");
+        assert_eq!(pack.dir_in(&prefs, Some(&root)), native_dir);
+
+        // 3. 正式版额外/第三方模型包在 `<root>/plugins/<extra_id>` + `<root>/models/<extra_id>` 中被透明发现，且忽略 JS 插件
+        let extra_id = "community.formal-extra-asr";
+        let extra_model_dir = root.join("models").join(extra_id);
+        let extra_plugin_dir = root.join("plugins").join(extra_id);
+        fs::create_dir_all(&extra_model_dir).unwrap();
+        fs::create_dir_all(&extra_plugin_dir).unwrap();
+        fs::write(extra_model_dir.join("encoder.onnx"), weight_bytes).unwrap();
+        fs::write(
+            extra_plugin_dir.join("manifest.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id": extra_id,
+                "name": "Formal Extra ASR",
+                "version": "1.1.0",
+                "runtime": { "kind": "model-pack" },
+                "models": [],
+                "modelPack": {
+                    "engine": "sherpa-onnx-offline",
+                    "params": {},
+                    "files": [{
+                        "path": "encoder.onnx",
+                        "sizeBytes": weight_bytes.len() as u64,
+                        "sha256": weight_hash,
+                        "download": { "url": "" }
+                    }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let js_plugin_dir = root.join("plugins").join("community.js-connector");
+        fs::create_dir_all(&js_plugin_dir).unwrap();
+        fs::write(
+            js_plugin_dir.join("manifest.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id": "community.js-connector",
+                "name": "JS Connector",
+                "version": "1.0.0",
+                "runtime": { "kind": "javascript", "entrypoint": "index.js" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let extras = installed_extra_packs_in(&root);
+        assert_eq!(extras.len(), 1);
+        assert_eq!(extras[0].manifest.id, extra_id);
+        assert_eq!(extras[0].dir, extra_model_dir);
+        assert!(verify_installed_extra_hashes_in(&root).is_empty());
+
+        // 4. 正式版原地卸载会清理受管 model-packs、正式版 models 与 model-pack plugins，不误删 JS 插件；
+        //    测试版隔离构建下 `is_beta_data_dir` 恒为 true，仅清理受管 model-packs，不触碰正式版目录。
+        assert_eq!(is_beta_data_dir(&root), crate::identity::IS_BETA);
+        pack.uninstall_in(&prefs, Some(&root)).unwrap();
+        assert!(!native_dir.exists());
+        if crate::identity::IS_BETA {
+            assert!(formal_model_dir.is_dir());
+            assert!(formal_plugin_dir.is_dir());
+        } else {
+            assert!(!formal_model_dir.exists());
+            assert!(!formal_plugin_dir.exists());
+        }
+        assert!(js_plugin_dir.is_dir());
+
+        // 5. 测试版目录运行并挂载外部正式版 `Preferences.models` 时，严禁卸载外部正式版权重
+        let beta_root = root.join("com.henjicc.sayit.nshbeta");
+        let shared_formal_models = root.join("com.henjicc.sayit").join("models");
+        let shared_pack_dir = shared_formal_models.join(pack.source().0);
+        fs::create_dir_all(&beta_root).unwrap();
+        fs::create_dir_all(&shared_pack_dir).unwrap();
+        for entry in &pack.manifest().data.files {
+            let p = shared_pack_dir.join(&entry.path);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            let f = fs::File::create(&p).unwrap();
+            f.set_len(entry.size_bytes).unwrap();
+        }
+        let mut beta_prefs = Preferences::default();
+        beta_prefs.models = shared_formal_models.to_string_lossy().into_owned();
+        assert!(pack.uninstall_in(&beta_prefs, Some(&beta_root)).is_err());
+        assert!(shared_pack_dir.is_dir());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

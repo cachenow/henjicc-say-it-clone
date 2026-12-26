@@ -1,4 +1,4 @@
-//! 测试版使用独立的系统登录项。只有用户在设置中主动切换时才写入。
+//! 系统登录自启项管理。仅在用户在设置中主动切换时写入。
 use super::*;
 use auto_launch::{AutoLaunch, AutoLaunchBuilder};
 
@@ -43,7 +43,7 @@ fn launcher() -> Result<AutoLaunch, String> {
         return Err("程序路径包含登录项不支持的字符".into());
     }
     AutoLaunchBuilder::new()
-        .set_app_name(ID)
+        .set_app_name(crate::identity::AUTOSTART_APP_NAME)
         .set_app_path(path)
         .set_use_launch_agent(true)
         .set_args(&[AUTOSTART])

@@ -1,7 +1,8 @@
-//! 设置页扩展能力：独立测试版数据目录迁移、全局系统毛玻璃、本地 MCP 接入、软件更新、静音断流、完整诊断包与隔离重置。
+//! 设置页扩展能力：数据目录迁移、全局系统毛玻璃、本地 MCP 接入、软件更新、静音断流、完整诊断包与本地重置。
 //!
-//! 所有磁盘与配置操作严格限定于测试版独立目录（`com.henjicc.sayit.nshbeta` 及经校验的 `SayItBetaData`），
-//! 绝不读写正式版目录（`SayItData` / `com.henjicc.sayit`），且绝不移动或删除 `credentials/` 本地凭据库。
+//! 正式版支持默认数据目录与自定义 `SayItData` 迁移，并沿用 `data-root.json` 指针文件；
+//! 启用 `beta-isolated` 特性时严格隔离于测试版目录（`com.henjicc.sayit.nshbeta` / `SayItBetaData`）。
+//! 无论何种模式均绝不移动或删除默认目录中的 `credentials/` 本地凭据库。
 
 use super::*;
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
@@ -19,7 +20,7 @@ pub const CLEAR_LOGS_DIALOG: (Page, usize) = (Page::Settings, 12);
 pub const RESET_DATA_DIALOG: (Page, usize) = (Page::Settings, 13);
 
 const RELEASES_PAGE: &str = "https://github.com/henjicc/say-it/releases";
-const CUSTOM_ROOT_SUBDIR: &str = "SayItBetaData";
+const CUSTOM_ROOT_SUBDIR: &str = crate::identity::CUSTOM_ROOT_SUBDIR;
 const FORBIDDEN_PROD_NAMES: &[&str] = &["SayItData", "com.henjicc.sayit"];
 const PRODUCTION_ARTIFACT_FILES: &[&str] = &["say-it-state.json"];
 const POINTER_FILE: &str = "data-root.json";
@@ -70,8 +71,18 @@ const RUNTIME_LOG_TOTAL_MAX_BYTES: u64 = 50 * 1024 * 1024;
 const CONTENT_LOG_TOTAL_MAX_BYTES: u64 = 10 * 1024 * 1024;
 const RUNTIME_LOG_RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 const CONTENT_LOG_RETENTION: Duration = Duration::from_secs(24 * 3600);
-/// 仅在执行测试版完整重置时额外清理的默认私有目录子项。
+/// 仅在执行完整重置时额外清理的默认私有目录子项。
 const RESETTABLE_DEFAULT_DIRS: &[&str] = &[MIGRATED_BACKUPS_DIR];
+/// 正式版重置时需一并清理的旧版持久化与升级备份文件（仅删除非符号链接普通文件，绝不触碰 `credentials/` 与 `data-root.json`）。
+const RESETTABLE_FORMAL_ARTIFACT_FILES: &[&str] = &[
+    "say-it-state.json",
+    "say-it-state.json.bak",
+    "history.sqlite3.pre-native-upgrade.bak",
+    "history.sqlite3.pre-native-upgrade.bak-wal",
+    "history.sqlite3.pre-native-upgrade.bak-shm",
+    "model-hashes.json",
+];
+const DISABLED_PLUGIN_MARKER_PREFIX: &str = "disabled-";
 
 static DATA_ROOT_SLOT: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
 /// 单原子门控状态机：最高位表示迁移/重置独占锁，其余低位表示活跃业务写者计数（单变量 CAS 避免 ARM64 跨原子重排）。
@@ -119,13 +130,16 @@ pub(crate) use crate::engine::cloud::wire::{
     NSH_UPDATER_DISABLED_REASON, NSH_UPDATER_INSTALL_SUPPORTED,
 };
 
-/// 原生测试版独立版本号（绝不冒用正式版版本号参与更新判定，避免误拉正式版安装包）。
+const UPDATER_INSTALL_SUPPORTED: bool = crate::identity::UPDATER_INSTALL_SUPPORTED;
+const PROD_UPDATER_CHANNELS: &[&str] = &["stable", "beta"];
+const PROD_UPDATER_ASSET_PREFIXES: &[&str] = &["SayIt_", "SayIt-", "say-it_", "say-it-"];
+
+/// 当前构建版本号：正式版直接对齐 `CARGO_PKG_VERSION`，测试版隔离模式附加 `-nsh-beta` 后缀。
 pub(crate) fn app_version() -> &'static str {
-    static VER: OnceLock<String> = OnceLock::new();
-    VER.get_or_init(|| format!("{}-nsh-beta", env!("CARGO_PKG_VERSION")))
+    crate::identity::DISPLAY_VERSION
 }
 
-/// 仅用于展示当前原生版对齐的正式版功能基线版本，不参与更新比较与安装。
+/// 仅用于展示当前构建对齐的正式版功能基线版本。
 pub(crate) fn parity_base_version() -> &'static str {
     static BASE: OnceLock<String> = OnceLock::new();
     BASE.get_or_init(|| {
@@ -145,22 +159,7 @@ fn expected_installer_ext() -> &'static str {
     }
 }
 
-/// 校验资产归属：必须匹配原生测试版产品身份、通道、安全文件名与测试版前缀。
-pub(crate) fn validate_nsh_asset_ownership(
-    product_id: &str,
-    channel: &str,
-    filename: &str,
-) -> Result<(), String> {
-    if product_id.trim() != NSH_UPDATER_PRODUCT_ID {
-        return Err(format!(
-            "更新资产归属产品（{product_id}）与原生测试版（{NSH_UPDATER_PRODUCT_ID}）不一致，已拒绝"
-        ));
-    }
-    if channel.trim() != NSH_UPDATER_CHANNEL {
-        return Err(format!(
-            "更新通道「{channel}」不属于原生测试版独立通道（{NSH_UPDATER_CHANNEL}），已拒绝"
-        ));
-    }
+fn validate_safe_installer_filename(filename: &str) -> Result<String, String> {
     if filename.is_empty()
         || filename == "."
         || filename == ".."
@@ -177,6 +176,26 @@ pub(crate) fn validate_nsh_asset_ownership(
     if !lower.ends_with(expected_installer_ext()) {
         return Err(format!("安装包扩展名与当前平台不匹配：{filename}"));
     }
+    Ok(lower)
+}
+
+/// 校验测试版隔离资产归属：必须匹配原生测试版产品身份、通道、安全文件名与测试版前缀。
+pub(crate) fn validate_nsh_asset_ownership(
+    product_id: &str,
+    channel: &str,
+    filename: &str,
+) -> Result<(), String> {
+    if product_id.trim() != NSH_UPDATER_PRODUCT_ID {
+        return Err(format!(
+            "更新资产归属产品（{product_id}）与原生测试版（{NSH_UPDATER_PRODUCT_ID}）不一致，已拒绝"
+        ));
+    }
+    if channel.trim() != NSH_UPDATER_CHANNEL {
+        return Err(format!(
+            "更新通道「{channel}」不属于原生测试版独立通道（{NSH_UPDATER_CHANNEL}），已拒绝"
+        ));
+    }
+    let lower = validate_safe_installer_filename(filename)?;
     let has_beta_prefix = NSH_UPDATER_ASSET_PREFIXES
         .iter()
         .any(|p| lower.starts_with(&p.to_ascii_lowercase()));
@@ -208,7 +227,7 @@ pub(crate) fn validate_nsh_update_install(
         return Err(NSH_UPDATER_DISABLED_REASON.into());
     }
     validate_nsh_asset_ownership(product_id, NSH_UPDATER_CHANNEL, filename)?;
-    if !updates_dir.is_absolute() || touches_production_dir(updates_dir) {
+    if !updates_dir.is_absolute() || path_is_production_dir(updates_dir) {
         return Err("更新缓存目录非法或指向正式版目录，已拒绝安装".into());
     }
     if size_bytes == 0 || sha256.trim().len() != 64 {
@@ -217,6 +236,70 @@ pub(crate) fn validate_nsh_update_install(
     let candidate = updates_dir.join(filename);
     if !candidate.is_file() {
         return Err("未找到已校验的原生测试版安装包".into());
+    }
+    Ok(())
+}
+
+/// 按当前构建产品身份校验更新资产归属（正式版走官方通道，测试版隔离模式走 NSH 测试版守卫）。
+pub(crate) fn validate_asset_ownership(
+    product_id: &str,
+    channel: &str,
+    filename: &str,
+) -> Result<(), String> {
+    if crate::identity::IS_BETA {
+        return validate_nsh_asset_ownership(product_id, channel, filename);
+    }
+    if product_id.trim() != crate::identity::PRODUCT_ID {
+        return Err(format!(
+            "更新资产归属产品（{product_id}）与当前应用（{}）不一致，已拒绝",
+            crate::identity::PRODUCT_ID
+        ));
+    }
+    if !PROD_UPDATER_CHANNELS.contains(&channel.trim()) {
+        return Err(format!("更新通道「{channel}」无效，已拒绝"));
+    }
+    let lower = validate_safe_installer_filename(filename)?;
+    let has_forbidden_beta_prefix = NSH_UPDATER_ASSET_PREFIXES
+        .iter()
+        .any(|p| lower.starts_with(&p.to_ascii_lowercase()));
+    let has_prod_prefix = PROD_UPDATER_ASSET_PREFIXES
+        .iter()
+        .any(|p| lower.starts_with(&p.to_ascii_lowercase()));
+    if has_forbidden_beta_prefix || !has_prod_prefix {
+        return Err(format!("安装包「{filename}」与正式版资产命名规则不匹配，已拒绝操作"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_update_download(
+    available: &crate::engine::cloud::wire::WireAvailableUpdate,
+) -> Result<(), String> {
+    if crate::identity::IS_BETA {
+        return validate_nsh_update_download(available);
+    }
+    validate_asset_ownership(&available.product_id, &available.channel, &available.filename)
+}
+
+pub(crate) fn validate_update_install(
+    product_id: &str,
+    updates_dir: &Path,
+    filename: &str,
+    size_bytes: u64,
+    sha256: &str,
+) -> Result<(), String> {
+    if crate::identity::IS_BETA {
+        return validate_nsh_update_install(product_id, updates_dir, filename, size_bytes, sha256);
+    }
+    validate_asset_ownership(product_id, "stable", filename)?;
+    if !updates_dir.is_absolute() {
+        return Err("更新缓存目录非法，已拒绝安装".into());
+    }
+    if size_bytes == 0 || sha256.trim().len() != 64 {
+        return Err("安装包元数据无效，已拒绝安装".into());
+    }
+    let candidate = updates_dir.join(filename);
+    if !candidate.is_file() {
+        return Err("未找到已校验的安装包".into());
     }
     Ok(())
 }
@@ -336,10 +419,14 @@ impl Drop for MigrateLock {
     }
 }
 
-pub(crate) fn has_production_artifacts(dir: &Path) -> bool {
+pub(crate) fn dir_has_production_artifacts(dir: &Path) -> bool {
     PRODUCTION_ARTIFACT_FILES
         .iter()
         .any(|name| std::fs::symlink_metadata(dir.join(name)).is_ok())
+}
+
+pub(crate) fn has_production_artifacts(dir: &Path) -> bool {
+    crate::identity::IS_BETA && dir_has_production_artifacts(dir)
 }
 
 #[cfg(target_os = "macos")]
@@ -362,7 +449,10 @@ fn is_macos_system_root_symlink(_ancestor: &Path) -> bool {
     false
 }
 
-pub(crate) fn verify_no_link_in_ancestors(path: &Path) -> Result<(), String> {
+pub(crate) fn verify_no_link_in_ancestors_for_mode(
+    path: &Path,
+    beta_isolated: bool,
+) -> Result<(), String> {
     for ancestor in path.ancestors() {
         let Ok(meta) = std::fs::symlink_metadata(ancestor) else {
             continue;
@@ -373,13 +463,18 @@ pub(crate) fn verify_no_link_in_ancestors(path: &Path) -> Result<(), String> {
             }
             return Err("路径或其上级目录包含符号链接或目录联接点，已拒绝操作".into());
         }
-        if let Ok(canon) = std::fs::canonicalize(ancestor).map(strip_verbatim)
-            && touches_production_dir(&canon)
+        if beta_isolated
+            && let Ok(canon) = std::fs::canonicalize(ancestor).map(strip_verbatim)
+            && path_is_production_dir(&canon)
         {
             return Err("路径解析后指向正式版数据目录，已拒绝操作".into());
         }
     }
     Ok(())
+}
+
+pub(crate) fn verify_no_link_in_ancestors(path: &Path) -> Result<(), String> {
+    verify_no_link_in_ancestors_for_mode(path, crate::identity::IS_BETA)
 }
 
 /// 校验目录在磁盘层真实可写，避免迁移或重置半途因权限不足导致分裂。
@@ -419,18 +514,19 @@ fn probe_dir_writable(dir: &Path) -> Result<(), String> {
     probe_dir_writable_inner(dir, true)
 }
 
-/// 严格校验数据根归属于原生测试版，绝不仅依赖目录名黑名单：
-/// 1. 拒绝相对路径、任何祖先或自身的符号链接/目录联接点、正式版目录名及正式版持久化特征文件；
-/// 2. 自定义数据根必须携带有效的 `.sayit-nsh-beta-root.json` 归属标记；默认根在允许初始化时可补写该标记。
-pub(crate) fn verify_beta_owned_root(
+/// 按隔离模式校验数据根有效性：
+/// - 所有模式均拒绝相对路径、任何祖先或自身的符号链接/目录联接点与非目录路径；
+/// - `beta_isolated == true` 时额外禁止正式版目录名/持久化特征文件，并要求 `.sayit-nsh-beta-root.json` 归属标记。
+fn verify_owned_root_for_mode(
     root: &Path,
     default_root: &Path,
     allow_init_default: bool,
+    beta_isolated: bool,
 ) -> Result<PathBuf, String> {
-    if !root.is_absolute() || touches_production_dir(root) {
+    if !root.is_absolute() || (beta_isolated && path_is_production_dir(root)) {
         return Err("数据目录非法或指向正式版目录，已拒绝".into());
     }
-    verify_no_link_in_ancestors(root)?;
+    verify_no_link_in_ancestors_for_mode(root, beta_isolated)?;
     let meta =
         std::fs::symlink_metadata(root).map_err(|_| "数据目录不存在或无法访问".to_string())?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -439,23 +535,43 @@ pub(crate) fn verify_beta_owned_root(
     let canon = std::fs::canonicalize(root)
         .map(strip_verbatim)
         .map_err(|_| "无法解析数据目录真实路径".to_string())?;
-    if touches_production_dir(&canon) {
-        return Err("数据目录真实路径指向正式版目录，已拒绝".into());
-    }
-    if has_production_artifacts(&canon) {
-        return Err("检测到正式版数据文件（say-it-state.json），已拒绝操作".into());
-    }
-    let canon_default = canonical_or_lexical(default_root);
-    if path_eq(&canon, &canon_default) {
-        if allow_init_default {
-            crate::mcp::ensure_beta_root_marker(&canon)?;
+    if beta_isolated {
+        if path_is_production_dir(&canon) {
+            return Err("数据目录真实路径指向正式版目录，已拒绝".into());
+        }
+        if dir_has_production_artifacts(&canon) {
+            return Err("检测到正式版数据文件（say-it-state.json），已拒绝操作".into());
+        }
+        let canon_default = canonical_or_lexical(default_root);
+        if path_eq(&canon, &canon_default) {
+            if allow_init_default {
+                crate::mcp::ensure_beta_root_marker_strict(&canon)?;
+            } else {
+                crate::mcp::verify_beta_root_marker(&canon)?;
+            }
         } else {
             crate::mcp::verify_beta_root_marker(&canon)?;
         }
-    } else {
-        crate::mcp::verify_beta_root_marker(&canon)?;
     }
     Ok(canon)
+}
+
+fn verify_active_root(
+    root: &Path,
+    default_root: &Path,
+    allow_init_default: bool,
+) -> Result<PathBuf, String> {
+    verify_owned_root_for_mode(root, default_root, allow_init_default, crate::identity::IS_BETA)
+}
+
+/// 严格按测试版隔离策略校验数据根归属（用于隔离回归测试）。
+#[cfg(test)]
+pub(crate) fn verify_beta_owned_root(
+    root: &Path,
+    default_root: &Path,
+    allow_init_default: bool,
+) -> Result<PathBuf, String> {
+    verify_owned_root_for_mode(root, default_root, allow_init_default, true)
 }
 
 pub(crate) fn commit_active_root(next_active: PathBuf) {
@@ -557,7 +673,7 @@ fn path_is_inside(child: &Path, parent: &Path) -> bool {
     }
 }
 
-pub(crate) fn touches_production_dir(path: &Path) -> bool {
+pub(crate) fn path_is_production_dir(path: &Path) -> bool {
     path.components().any(|comp| {
         if let Component::Normal(seg) = comp {
             let text = seg.to_string_lossy();
@@ -570,6 +686,10 @@ pub(crate) fn touches_production_dir(path: &Path) -> bool {
     })
 }
 
+pub(crate) fn touches_production_dir(path: &Path) -> bool {
+    crate::identity::IS_BETA && path_is_production_dir(path)
+}
+
 fn read_configured_root(default_root: &Path) -> PathBuf {
     std::fs::read_to_string(default_root.join(POINTER_FILE))
         .ok()
@@ -577,6 +697,10 @@ fn read_configured_root(default_root: &Path) -> PathBuf {
         .map(|p| PathBuf::from(p.root.trim()))
         .filter(|p| p.is_absolute() && !touches_production_dir(p))
         .unwrap_or_else(|| default_root.to_path_buf())
+}
+
+fn default_data_dir() -> Option<PathBuf> {
+    crate::identity::cli_or_env_data_dir().or_else(nsh_core::element::data_dir)
 }
 
 /// 返回已初始化的进程有效数据目录（纯内存读取，不触碰 UI 线程上下文，可安全在后台线程与测试中调用）。
@@ -588,20 +712,30 @@ pub(crate) fn cached_effective_data_dir() -> Option<PathBuf> {
 }
 
 fn resolve_initial_active_root(default_root: &Path) -> PathBuf {
-    let _ = verify_beta_owned_root(default_root, default_root, true);
+    let _ = verify_active_root(default_root, default_root, true);
     let candidate = read_configured_root(default_root);
     if !path_eq(&candidate, default_root)
-        && let Ok(canon) = verify_beta_owned_root(&candidate, default_root, false)
+        && let Ok(canon) = verify_active_root(&candidate, default_root, false)
     {
         return canon;
     }
     canonical_or_lexical(default_root)
 }
 
-/// 返回当前实时生效的测试版数据目录（迁移或重置后无需重启即可实时切换，失败时安全回退默认测试目录）。
+/// 返回当前实时生效的数据目录（优先尊重 `--data-dir`/`SAYIT_DATA_DIR`，其次解析 `data-root.json` 指针，失败时回退默认目录）。
 pub(crate) fn effective_data_dir() -> Option<PathBuf> {
     if let Some(root) = cached_effective_data_dir() {
         return Some(root);
+    }
+    if let Some(override_dir) = crate::identity::cli_or_env_data_dir() {
+        let _ = std::fs::create_dir_all(&override_dir);
+        let mut guard = root_slot().write().unwrap_or_else(|e| e.into_inner());
+        if let Some(root) = guard.as_ref() {
+            return Some(root.clone());
+        }
+        let active_root = canonical_or_lexical(&override_dir);
+        *guard = Some(active_root.clone());
+        return Some(active_root);
     }
     let default_root = nsh_core::element::data_dir()?;
     let mut guard = root_slot().write().unwrap_or_else(|e| e.into_inner());
@@ -617,11 +751,11 @@ pub(crate) fn load_data_root_status(default_root: &Path, active_root: &Path) -> 
     let configured = read_configured_root(default_root);
     let is_custom = !path_eq(&configured, default_root);
     let mismatch = !path_eq(active_root, &configured);
-    // 若配置指向的外置目录已拔出或未通过测试版归属校验，启动已自动回退到默认目录；
+    // 若配置指向的外置目录已拔出或未通过归属/安全校验，启动已自动回退到默认目录；
     // 此时绝不能永久锁定 UI，允许用户重新选择目录或一键「恢复默认位置」清理失效指针。
     let (restart_required, fallback_notice) = if mismatch
         && is_custom
-        && verify_beta_owned_root(&configured, default_root, false).is_err()
+        && verify_active_root(&configured, default_root, false).is_err()
     {
         (
             false,
@@ -640,15 +774,21 @@ pub(crate) fn load_data_root_status(default_root: &Path, active_root: &Path) -> 
     }
 }
 
-pub(crate) fn resolve_target_root(
+fn resolve_target_root_for_mode(
     picked: &Path,
     default_root: &Path,
     active_root: &Path,
+    beta_isolated: bool,
 ) -> Result<PathBuf, String> {
+    let subdir = if beta_isolated {
+        "SayItBetaData"
+    } else {
+        "SayItData"
+    };
     if !picked.is_absolute() {
         return Err("请选择有效的绝对目录路径".into());
     }
-    verify_no_link_in_ancestors(picked)?;
+    verify_no_link_in_ancestors_for_mode(picked, beta_isolated)?;
     let meta = std::fs::symlink_metadata(picked).map_err(|_| "所选目录不存在或无法访问")?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err("不支持将符号链接、目录联接点或非目录路径作为数据目录".into());
@@ -659,10 +799,10 @@ pub(crate) fn resolve_target_root(
     let canon_default = canonical_or_lexical(default_root);
     let canon_active = canonical_or_lexical(active_root);
 
-    if touches_production_dir(picked) || touches_production_dir(&canon_picked) {
+    if beta_isolated && (path_is_production_dir(picked) || path_is_production_dir(&canon_picked)) {
         return Err("禁止选择正式版数据目录，请选择独立文件夹".into());
     }
-    if has_production_artifacts(&canon_picked) {
+    if beta_isolated && dir_has_production_artifacts(&canon_picked) {
         return Err("所选目录包含正式版数据文件，禁止作为测试版数据目录".into());
     }
 
@@ -670,17 +810,17 @@ pub(crate) fn resolve_target_root(
     let target = if restoring_default
         || canon_picked
             .file_name()
-            .is_some_and(|n| n.eq_ignore_ascii_case(CUSTOM_ROOT_SUBDIR))
+            .is_some_and(|n| n.eq_ignore_ascii_case(subdir))
     {
         canon_picked.clone()
     } else {
-        canon_picked.join(CUSTOM_ROOT_SUBDIR)
+        canon_picked.join(subdir)
     };
 
-    if touches_production_dir(&target) {
+    if beta_isolated && path_is_production_dir(&target) {
         return Err("禁止迁移到正式版数据目录".into());
     }
-    verify_no_link_in_ancestors(&target)?;
+    verify_no_link_in_ancestors_for_mode(&target, beta_isolated)?;
 
     let canon_target = if let Ok(tmeta) = std::fs::symlink_metadata(&target) {
         if tmeta.file_type().is_symlink() || !tmeta.is_dir() {
@@ -689,7 +829,9 @@ pub(crate) fn resolve_target_root(
         let resolved = std::fs::canonicalize(&target)
             .map(strip_verbatim)
             .map_err(|_| "无法解析目标目录真实路径")?;
-        if touches_production_dir(&resolved) || has_production_artifacts(&resolved) {
+        if beta_isolated
+            && (path_is_production_dir(&resolved) || dir_has_production_artifacts(&resolved))
+        {
             return Err("目标路径指向正式版数据目录或包含正式版文件，已拒绝迁移".into());
         }
         resolved
@@ -712,7 +854,7 @@ pub(crate) fn resolve_target_root(
     }
 
     if restoring_default {
-        verify_beta_owned_root(&canon_target, &canon_default, true)?;
+        verify_owned_root_for_mode(&canon_target, &canon_default, true, beta_isolated)?;
     } else if canon_target.exists()
         && std::fs::read_dir(&canon_target)
             .map_err(|e| format!("无法检查目标目录内容：{e}"))?
@@ -720,12 +862,19 @@ pub(crate) fn resolve_target_root(
             .is_some()
     {
         return Err(format!(
-            "目标目录 {} 非空，请选择空目录或其他位置",
-            CUSTOM_ROOT_SUBDIR
+            "目标目录 {subdir} 非空，请选择空目录或其他位置"
         ));
     }
 
     Ok(canon_target)
+}
+
+pub(crate) fn resolve_target_root(
+    picked: &Path,
+    default_root: &Path,
+    active_root: &Path,
+) -> Result<PathBuf, String> {
+    resolve_target_root_for_mode(picked, default_root, active_root, crate::identity::IS_BETA)
 }
 
 fn count_dir_stats(dir: &Path) -> Result<(usize, u64), String> {
@@ -1117,6 +1266,40 @@ fn copy_dir_recursive_txn(
     Ok(())
 }
 
+fn collect_disabled_plugin_marker_names(dir: &Path) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(names),
+        Err(err) => return Err(format!("读取目录 {} 失败：{err}", dir.display())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("枚举目录 {} 失败：{e}", dir.display()))?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !name.starts_with(DISABLED_PLUGIN_MARKER_PREFIX)
+            || name.len() <= DISABLED_PLUGIN_MARKER_PREFIX.len()
+        {
+            continue;
+        }
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("读取文件属性 {} 失败：{e}", path.display()))?;
+        if meta.file_type().is_symlink() || crate::mcp::is_link_or_junction(&meta) {
+            return Err(format!(
+                "数据目录包含不允许迁移的符号链接：{}",
+                path.display()
+            ));
+        }
+        if meta.is_file() {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
 fn migrate_test_data_root_impl(
     default_root: &Path,
     active_root: &Path,
@@ -1130,8 +1313,8 @@ fn migrate_test_data_root_impl(
     if cancel.load(Ordering::Acquire) {
         return Err("已取消数据目录迁移".into());
     }
-    let canon_default = verify_beta_owned_root(default_root, default_root, true)?;
-    let canon_active = verify_beta_owned_root(active_root, &canon_default, true)?;
+    let canon_default = verify_active_root(default_root, default_root, true)?;
+    let canon_active = verify_active_root(active_root, &canon_default, true)?;
 
     // 若启动时因外置目录失效已临时回退到默认目录，用户选择「恢复默认位置」时仅清理失效指针即可。
     let configured = read_configured_root(&canon_default);
@@ -1146,7 +1329,9 @@ fn migrate_test_data_root_impl(
         {
             std::fs::remove_file(&pointer).map_err(|e| format!("清理目录指针失败：{e}"))?;
         }
-        crate::mcp::ensure_beta_root_marker(&canon_default)?;
+        if crate::identity::IS_BETA {
+            crate::mcp::ensure_beta_root_marker(&canon_default)?;
+        }
         commit_active_root(canon_default.clone());
         return Ok(MigrationOutcome {
             status: load_data_root_status(&canon_default, &canon_default),
@@ -1158,6 +1343,7 @@ fn migrate_test_data_root_impl(
     let target = resolve_target_root(picked, &canon_default, &canon_active)?;
     crate::history_db::wal_checkpoint_truncate(&canon_active);
 
+    let disabled_markers = collect_disabled_plugin_marker_names(&canon_active)?;
     let mut total_files = 0usize;
     let mut total_bytes = 0u64;
     for name in MIGRATABLE_FILES {
@@ -1174,6 +1360,17 @@ fn migrate_test_data_root_impl(
                 total_bytes = total_bytes.saturating_add(meta.len());
             }
             Ok(_) | Err(_) => {}
+        }
+    }
+    for name in &disabled_markers {
+        let p = canon_active.join(name);
+        if let Ok(meta) = std::fs::symlink_metadata(&p)
+            && !meta.file_type().is_symlink()
+            && !crate::mcp::is_link_or_junction(&meta)
+            && meta.is_file()
+        {
+            total_files += 1;
+            total_bytes = total_bytes.saturating_add(meta.len());
         }
     }
     for name in MIGRATABLE_DIRS {
@@ -1236,12 +1433,15 @@ fn migrate_test_data_root_impl(
     let mut suspended = None;
     let mut copied_records: Vec<(PathBuf, u64)> = Vec::new();
     let copy_and_commit: Result<(), String> = (|| {
-        // 恢复默认位置时，旧授权、提案与过滤规则不得覆盖当前目录中的关闭或删除状态。
+        // 恢复默认位置时，旧授权、提案、过滤规则与插件停用标记不得覆盖当前目录中的状态。
         for name in MIGRATABLE_FILES.iter().copied().chain([
             crate::mcp::NSH_MCP_HISTORY_FILE,
             crate::mcp::NSH_MCP_PERSONA_FILE,
         ]) {
             txn.backup_existing_if_needed(&canon_target.join(name), Path::new(name))?;
+        }
+        for name in collect_disabled_plugin_marker_names(&canon_target)? {
+            txn.backup_existing_if_needed(&canon_target.join(&name), Path::new(&name))?;
         }
         for name in MIGRATABLE_DIRS {
             if cancel.load(Ordering::Acquire) {
@@ -1278,11 +1478,13 @@ fn migrate_test_data_root_impl(
             return Err("已取消数据目录迁移".into());
         }
 
-        let marker_path = canon_target.join(crate::mcp::BETA_ROOT_MARKER_FILE);
-        let marker_existed = std::fs::symlink_metadata(&marker_path).is_ok();
-        crate::mcp::ensure_beta_root_marker(&canon_target)?;
-        if !marker_existed {
-            txn.created_files.push(marker_path);
+        if crate::identity::IS_BETA {
+            let marker_path = canon_target.join(crate::mcp::BETA_ROOT_MARKER_FILE);
+            let marker_existed = std::fs::symlink_metadata(&marker_path).is_ok();
+            crate::mcp::ensure_beta_root_marker(&canon_target)?;
+            if !marker_existed {
+                txn.created_files.push(marker_path);
+            }
         }
         // 在发布目标授权前原子移走源授权；若切换指针失败，先撤掉目标授权再还原源文件。
         let enabled = crate::mcp::read_enabled(&canon_active);
@@ -1320,6 +1522,27 @@ fn migrate_test_data_root_impl(
             copied += 1;
             on_progress(copied, total_files);
         }
+        for name in &disabled_markers {
+            if cancel.load(Ordering::Acquire) {
+                return Err("已取消数据目录迁移".into());
+            }
+            let from = canon_active.join(name);
+            match std::fs::symlink_metadata(&from) {
+                Ok(meta) if meta.is_file() && !crate::mcp::is_link_or_junction(&meta) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => return Err(format!("无法安全迁移 {name}")),
+            }
+            #[cfg(test)]
+            if faults.fail_after_files.is_some_and(|limit| copied >= limit) {
+                return Err("注入目标磁盘写入失败".into());
+            }
+            let dst = canon_target.join(name);
+            let bytes = copy_file_cancellable(&from, &dst, cancel)?;
+            copied_records.push((dst.clone(), bytes));
+            txn.created_files.push(dst);
+            copied += 1;
+            on_progress(copied, total_files);
+        }
         let mut expected_files = total_files;
         let mut expected_bytes = total_bytes;
         if enabled {
@@ -1328,9 +1551,20 @@ fn migrate_test_data_root_impl(
                 crate::mcp::NSH_MCP_PERSONA_FILE,
             ] {
                 let from = canon_active.join(name);
-                let src_meta = std::fs::symlink_metadata(&from).map_err(|_| {
-                    format!("MCP 快照 {name} 不可用，请重新开启 MCP 或先关闭再迁移")
-                })?;
+                let src_meta = match std::fs::symlink_metadata(&from) {
+                    Ok(meta) => meta,
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::NotFound
+                            && !crate::identity::IS_BETA =>
+                    {
+                        continue;
+                    }
+                    Err(_) => {
+                        return Err(format!(
+                            "MCP 快照 {name} 不可用，请重新开启 MCP 或先关闭再迁移"
+                        ));
+                    }
+                };
                 if !src_meta.is_file() || crate::mcp::is_link_or_junction(&src_meta) {
                     return Err(format!(
                         "MCP 快照 {name} 不可用，请重新开启 MCP 或先关闭再迁移"
@@ -1415,6 +1649,18 @@ fn migrate_test_data_root_impl(
             cleanup_warnings.push(format!("{file}（{err}）"));
         }
     }
+    for file in &disabled_markers {
+        let src = canon_active.join(file);
+        if let Ok(meta) = std::fs::symlink_metadata(&src)
+            && !meta.file_type().is_symlink()
+            && !crate::mcp::is_link_or_junction(&meta)
+            && meta.is_file()
+            && let Err(err) = std::fs::remove_file(&src)
+        {
+            crate::dlog!("[data-root] 清理已迁移源文件 {file} 失败：{err}");
+            cleanup_warnings.push(format!("{file}（{err}）"));
+        }
+    }
     let is_custom = !path_eq(&canon_target, &canon_default);
     commit_active_root(canon_target.clone());
 
@@ -1450,8 +1696,15 @@ pub(crate) fn migrate_test_data_root(
     )
 }
 
-fn clean_whitelisted_entries(root: &Path, include_default_extras: bool) -> Result<(), String> {
-    if !root.exists() || touches_production_dir(root) || has_production_artifacts(root) {
+fn clean_whitelisted_entries(
+    root: &Path,
+    include_default_extras: bool,
+    beta_isolated: bool,
+) -> Result<(), String> {
+    if !root.exists()
+        || (beta_isolated
+            && (path_is_production_dir(root) || dir_has_production_artifacts(root)))
+    {
         return Ok(());
     }
     for name in MIGRATABLE_FILES {
@@ -1461,6 +1714,38 @@ fn clean_whitelisted_entries(root: &Path, include_default_extras: bool) -> Resul
             && meta.is_file()
         {
             std::fs::remove_file(&p).map_err(|e| format!("删除 {name} 失败：{e}"))?;
+        }
+    }
+    if !beta_isolated {
+        for name in RESETTABLE_FORMAL_ARTIFACT_FILES {
+            let p = root.join(name);
+            if let Ok(meta) = std::fs::symlink_metadata(&p)
+                && !meta.file_type().is_symlink()
+                && !crate::mcp::is_link_or_junction(&meta)
+                && meta.is_file()
+            {
+                std::fs::remove_file(&p).map_err(|e| format!("删除 {name} 失败：{e}"))?;
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !name.starts_with(DISABLED_PLUGIN_MARKER_PREFIX)
+                || name.len() <= DISABLED_PLUGIN_MARKER_PREFIX.len()
+            {
+                continue;
+            }
+            let p = entry.path();
+            if let Ok(meta) = std::fs::symlink_metadata(&p)
+                && !meta.file_type().is_symlink()
+                && !crate::mcp::is_link_or_junction(&meta)
+                && meta.is_file()
+            {
+                std::fs::remove_file(&p).map_err(|e| format!("删除 {name} 失败：{e}"))?;
+            }
         }
     }
     for name in MIGRATABLE_DIRS {
@@ -1486,20 +1771,18 @@ fn clean_whitelisted_entries(root: &Path, include_default_extras: bool) -> Resul
     Ok(())
 }
 
-/// 严格校验测试版归属后仅清理默认目录与当前激活目录中白名单内的数据条目，
-/// 绝不清理未通过归属校验的目录，也绝不触碰 `credentials/` 与正式版目录。
-pub(crate) fn reset_isolated_test_data(
+fn reset_isolated_test_data_for_mode(
     default_root: &Path,
     active_root: &Path,
+    beta_isolated: bool,
 ) -> Result<(), String> {
     let _guard = MigrateLock::acquire()?;
     crate::engine::residency::release();
-    let canon_default = verify_beta_owned_root(default_root, default_root, true)?;
+    let canon_default = verify_owned_root_for_mode(default_root, default_root, true, beta_isolated)?;
     let canon_active = if path_eq(active_root, &canon_default) {
         canon_default.clone()
     } else {
-        // 自定义目录必须具备有效的原生测试版归属标记且无正式版特征文件，否则拒绝清理任何数据。
-        verify_beta_owned_root(active_root, &canon_default, false)?
+        verify_owned_root_for_mode(active_root, &canon_default, false, beta_isolated)?
     };
     // 在清理任何磁盘数据前先探测默认目录与激活目录的真实可写性，避免“磁盘已删但写回失败”的撕裂状态。
     probe_dir_writable(&canon_default)?;
@@ -1511,20 +1794,33 @@ pub(crate) fn reset_isolated_test_data(
     if !path_eq(&canon_active, &canon_default) {
         crate::mcp::revoke_dir(&canon_active)?;
         crate::history_db::wal_checkpoint_truncate(&canon_active);
-        clean_whitelisted_entries(&canon_active, false)?;
+        clean_whitelisted_entries(&canon_active, false, beta_isolated)?;
     }
-    clean_whitelisted_entries(&canon_default, true)?;
+    clean_whitelisted_entries(&canon_default, true, beta_isolated)?;
     // 保留 data-root.json 指针与用户自定义数据目录选择，对齐主分支 data_root.rs。
     let next_root = if !path_eq(&canon_active, &canon_default) {
         let _ = std::fs::create_dir_all(&canon_active);
-        crate::mcp::ensure_beta_root_marker(&canon_active)?;
+        if beta_isolated {
+            crate::mcp::ensure_beta_root_marker_strict(&canon_active)?;
+        }
         canon_active
     } else {
-        crate::mcp::ensure_beta_root_marker(&canon_default)?;
+        if beta_isolated {
+            crate::mcp::ensure_beta_root_marker_strict(&canon_default)?;
+        }
         canon_default
     };
     commit_active_root(next_root);
     Ok(())
+}
+
+/// 校验目录归属与可写性后仅清理默认目录与当前激活目录中白名单内的数据条目，
+/// 绝不触碰 `credentials/` 与 `data-root.json`。
+pub(crate) fn reset_isolated_test_data(
+    default_root: &Path,
+    active_root: &Path,
+) -> Result<(), String> {
+    reset_isolated_test_data_for_mode(default_root, active_root, crate::identity::IS_BETA)
 }
 
 fn migration_blocker(s: Studio) -> Option<&'static str> {
@@ -2156,7 +2452,12 @@ pub(crate) fn format_diagnostic_summary(
         .map(|a| format!("（当前可用 {a} MB）"))
         .unwrap_or_default();
     let mut lines = vec![
-        "### SayIt 诊断摘要 (NSH Beta · Redacted)".to_owned(),
+        if crate::identity::IS_BETA {
+            "### SayIt 诊断摘要 (NSH Beta · Redacted)"
+        } else {
+            "### SayIt 诊断摘要 (Redacted)"
+        }
+        .to_owned(),
         format!(
             "- **版本 / 系统**：v{} (`{}` / `{}`)",
             app_version(),
@@ -2561,9 +2862,21 @@ pub fn export_diagnostic_bundle_dialog(
             serde_json::to_vec_pretty(&summary_json).unwrap_or_default(),
         )
     });
+    let diag_channel = if crate::identity::IS_BETA {
+        crate::identity::UPDATER_DEFAULT_CHANNEL.to_owned()
+    } else {
+        s.prefs.with_untracked(|p| {
+            let ch = p.updater.channel.trim();
+            if ch.is_empty() {
+                crate::identity::UPDATER_DEFAULT_CHANNEL.to_owned()
+            } else {
+                ch.to_owned()
+            }
+        })
+    };
     let meta = serde_json::json!({
         "app": "sayit-nsh",
-        "channel": "nsh-beta",
+        "channel": diag_channel,
         "version": app_version(),
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
@@ -2688,7 +3001,7 @@ pub fn check_updates_now(s: Studio, manual: bool) {
     // 统一刷新本地模型与官方插件在线目录，保持三合一更新检查体验一致。
     s.downloads.refresh_online_catalog();
     s.plugins.refresh_catalog(s);
-    if !NSH_UPDATER_INSTALL_SUPPORTED {
+    if !UPDATER_INSTALL_SUPPORTED {
         let my_gen = s.update_gen.with(|g| {
             *g = g.wrapping_add(1);
             *g
@@ -2773,7 +3086,14 @@ pub fn check_updates_now(s: Studio, manual: bool) {
         }
         return;
     };
-    let channel = NSH_UPDATER_CHANNEL.to_owned();
+    let channel = if crate::identity::IS_BETA {
+        Some(crate::identity::UPDATER_DEFAULT_CHANNEL.to_owned())
+    } else {
+        let ch = s
+            .prefs
+            .with_untracked(|p| p.updater.channel.trim().to_owned());
+        (!ch.is_empty()).then_some(ch)
+    };
     let version = app_version().to_owned();
     let my_gen = s.update_gen.with(|g| {
         *g = g.wrapping_add(1);
@@ -2787,7 +3107,7 @@ pub fn check_updates_now(s: Studio, manual: bool) {
     });
     spawn(async move {
         let res = nsh_core::element::blocking(move || {
-            engine::cloud::updater_check(version, Some(channel), dir)
+            engine::cloud::updater_check(version, channel, dir)
         })
         .await
         .map_err(|e| e.to_string())
@@ -2827,7 +3147,7 @@ pub fn check_updates_now(s: Studio, manual: bool) {
                     available,
                     ready_path,
                 }) => {
-                    if let Err(err) = validate_nsh_asset_ownership(
+                    if let Err(err) = validate_asset_ownership(
                         &available.product_id,
                         &available.channel,
                         &available.filename,
@@ -2871,7 +3191,7 @@ fn start_update_download(s: Studio) {
     if s.preview {
         return;
     }
-    if !NSH_UPDATER_INSTALL_SUPPORTED {
+    if !UPDATER_INSTALL_SUPPORTED {
         s.update_check.update(|u| {
             u.error = NSH_UPDATER_DISABLED_REASON.into();
         });
@@ -2884,7 +3204,7 @@ fn start_update_download(s: Studio) {
     }) else {
         return;
     };
-    if let Err(err) = validate_nsh_update_download(&wire) {
+    if let Err(err) = validate_update_download(&wire) {
         s.update_check.update(|u| u.error = err);
         return;
     }
@@ -2963,7 +3283,7 @@ fn install_downloaded_update(s: Studio) {
     if s.preview {
         return;
     }
-    if !NSH_UPDATER_INSTALL_SUPPORTED {
+    if !UPDATER_INSTALL_SUPPORTED {
         s.update_check.update(|u| {
             u.installing = false;
             u.error = NSH_UPDATER_DISABLED_REASON.into();
@@ -2996,7 +3316,7 @@ fn install_downloaded_update(s: Studio) {
             return;
         }
     };
-    if let Err(err) = validate_nsh_update_install(
+    if let Err(err) = validate_update_install(
         &wire.product_id,
         &dir,
         &wire.filename,
@@ -3143,9 +3463,15 @@ pub fn data_dir_dialog(
                 .py(px(16.))
                 .gap(px(14.))
                 .child(
-                    text(crate::i18n::t(&format!(
-                        "支持直接选择或输入路径（如 {sample_root}），将自动在该目录下创建独立的 {CUSTOM_ROOT_SUBDIR} 文件夹，与正式版数据完全隔离。"
-                    )).into_owned())
+                    text(crate::i18n::t(&if crate::identity::IS_BETA {
+                        format!(
+                            "支持直接选择或输入路径（如 {sample_root}），将自动在该目录下创建独立的 {CUSTOM_ROOT_SUBDIR} 文件夹，与正式版数据完全隔离。"
+                        )
+                    } else {
+                        format!(
+                            "支持直接选择或输入路径（如 {sample_root}），将自动在该目录下创建独立的 {CUSTOM_ROOT_SUBDIR} 文件夹。"
+                        )
+                    }).into_owned())
                     .font_family(FONT)
                     .text_size(px(12.5))
                     .line_height(nsh_core::LineHeight::Multiple(1.55))
@@ -3391,19 +3717,21 @@ pub fn data_dir_dialog(
 
 pub fn data_root_section(s: Studio) -> View {
     let t = theme();
+    let preview_root = PathBuf::from(format!(
+        r"C:\Users\example\AppData\Local\{}",
+        crate::identity::PRODUCT_ID
+    ));
     let initial = if s.preview {
         DataRootStatus {
-            active_root: PathBuf::from(r"C:\Users\example\AppData\Local\com.henjicc.sayit.nshbeta"),
-            configured_root: PathBuf::from(
-                r"C:\Users\example\AppData\Local\com.henjicc.sayit.nshbeta",
-            ),
-            default_root: PathBuf::from(r"C:\Users\example\AppData\Local\com.henjicc.sayit.nshbeta"),
+            active_root: preview_root.clone(),
+            configured_root: preview_root.clone(),
+            default_root: preview_root,
             is_custom: false,
             restart_required: false,
             fallback_notice: None,
         }
     } else if let (Some(default_root), Some(active_root)) =
-        (nsh_core::element::data_dir(), effective_data_dir())
+        (default_data_dir(), effective_data_dir())
     {
         load_data_root_status(&default_root, &active_root)
     } else {
@@ -3423,7 +3751,7 @@ pub fn data_root_section(s: Studio) -> View {
         effect(move || {
             let _ = s.data_root_rev.get();
             if let (Some(default_root), Some(active_root)) =
-                (nsh_core::element::data_dir(), effective_data_dir())
+                (default_data_dir(), effective_data_dir())
             {
                 status.set(load_data_root_status(&default_root, &active_root));
             }
@@ -3513,12 +3841,20 @@ pub fn data_root_section(s: Studio) -> View {
                     s.plugins.rescan();
                     s.downloads.refresh_extra();
                     let mut note = if let Some(backup) = outcome.backup_dir {
-                        format!(
-                            "测试版数据目录已切换并立即生效；默认目录中原有的同名旧文件已安全备份至 {}",
-                            backup.file_name().unwrap_or_default().to_string_lossy()
-                        )
-                    } else {
+                        let backup_name = backup.file_name().unwrap_or_default().to_string_lossy();
+                        if crate::identity::IS_BETA {
+                            format!(
+                                "测试版数据目录已切换并立即生效；默认目录中原有的同名旧文件已安全备份至 {backup_name}"
+                            )
+                        } else {
+                            format!(
+                                "数据目录已切换并立即生效；默认目录中原有的同名旧文件已安全备份至 {backup_name}"
+                            )
+                        }
+                    } else if crate::identity::IS_BETA {
                         "测试版数据目录已切换并立即生效。".into()
+                    } else {
+                        "数据目录已切换并立即生效。".into()
                     };
                     if !outcome.cleanup_warnings.is_empty() {
                         is_error.try_set(true);
@@ -3591,7 +3927,11 @@ pub fn data_root_section(s: Studio) -> View {
                                 },
                             )),
                     )
-                    .tooltip(tip("测试版模型包、历史记录、插件包、提示音、录音、日志与 MCP 配置保存在独立文件夹中，与正式版完全隔离；本地偏好设置与加密凭据留在测试版默认私有目录。")),
+                    .tooltip(tip(if crate::identity::IS_BETA {
+                        "测试版模型包、历史记录、插件包、提示音、录音、日志与 MCP 配置保存在独立文件夹中，与正式版完全隔离；本地偏好设置与加密凭据留在测试版默认私有目录。"
+                    } else {
+                        "模型包、历史记录、插件包、提示音、录音、日志与 MCP 配置保存在该文件夹中；本地偏好设置与加密凭据留在默认私有目录。"
+                    })),
                 )
                 .child(dynamic(move || {
                     let st = status.get();
@@ -3738,7 +4078,7 @@ pub fn mcp_section(s: Studio) -> View {
             enabled: false,
             binary_path: "sayit-mcp.exe".into(),
             binary_ready: true,
-            data_dir: r"C:\Users\example\AppData\Local\com.henjicc.sayit.nshbeta".into(),
+            data_dir: format!(r"C:\Users\example\AppData\Local\{}", crate::identity::PRODUCT_ID),
             config_json: String::new(),
             pending_proposal: None,
         }
@@ -3763,7 +4103,7 @@ pub fn mcp_section(s: Studio) -> View {
             let _ = s.data_root_rev.get();
             if let Some(dir) = crate::mcp::data_dir() {
                 status.set(crate::mcp::build_status(&dir));
-                let locked = nsh_core::element::data_dir()
+                let locked = default_data_dir()
                     .is_some_and(|def| load_data_root_status(&def, &dir).restart_required);
                 root_restart_locked.set(locked);
             }
@@ -3792,8 +4132,13 @@ pub fn mcp_section(s: Studio) -> View {
                             status.update(|st| st.enabled = next);
                             return;
                         }
+                        let missing_dir_err = if crate::identity::IS_BETA {
+                            "无法定位测试版数据目录"
+                        } else {
+                            "无法定位数据目录"
+                        };
                         if effective_data_dir().is_none() {
-                            s.message.set("无法定位测试版数据目录".into());
+                            s.message.set(missing_dir_err.into());
                             return;
                         }
                         toggling.set(true);
@@ -3813,7 +4158,7 @@ pub fn mcp_section(s: Studio) -> View {
                             let res = nsh_core::element::blocking(move || {
                                 let _write_guard = try_enter_data_write()?;
                                 let dir = cached_effective_data_dir()
-                                    .ok_or_else(|| "无法定位测试版数据目录".to_owned())?;
+                                    .ok_or_else(|| missing_dir_err.to_owned())?;
                                 if let Some((records, history_enabled, save_history, persona)) = snapshot_args {
                                     crate::mcp::enable_with_snapshots(&dir, &records, history_enabled, save_history, &persona)
                                 } else {
@@ -3853,7 +4198,11 @@ pub fn mcp_section(s: Studio) -> View {
                         || s.resetting.get()
                 }),
             )
-            .tooltip(tip("在测试版隔离数据目录中写入 MCP 开关配置与客户端连接片段，供外部 AI 通过本地 stdio 提交「个性设定」提案，不访问正式版数据。")),
+            .tooltip(tip(if crate::identity::IS_BETA {
+                "在测试版隔离数据目录中写入 MCP 开关配置与客户端连接片段，供外部 AI 通过本地 stdio 提交「个性设定」提案，不访问正式版数据。"
+            } else {
+                "开启后在数据目录中写入 MCP 开关配置与客户端连接片段，供外部 AI 通过本地 stdio 读取听写记录并提交「个性设定」建议。"
+            })),
         )
         .child(dynamic(move || {
             let st = status.get();
@@ -3984,16 +4333,18 @@ pub fn update_section(s: Studio) -> View {
                         .items_center()
                         .gap(px(8.))
                         .child(line(format!("v{version}"), 13., t.muted))
-                        .child(
-                            view()
-                                .rounded(px(4.))
-                                .border_1()
-                                .border_color(rgb(t.line))
-                                .bg(t.surface_bg())
-                                .px(px(6.))
-                                .py(px(1.))
-                                .child(line("测试版", 11., t.muted)),
-                        )
+                        .when(crate::identity::IS_BETA, |v| {
+                            v.child(
+                                view()
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(rgb(t.line))
+                                    .bg(t.surface_bg())
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .child(line("测试版", 11., t.muted)),
+                            )
+                        })
                         .child(if let Some(rel) = app_available.clone() {
                             let label = if snap.ready_path.is_some() {
                                 format!("安装 v{}", rel.version)
@@ -4023,7 +4374,7 @@ pub fn update_section(s: Studio) -> View {
                         .when(snap.downloading, |v| {
                             v.child(secondary("取消下载", move || cancel_update_download(s)))
                         })
-                        .when(!NSH_UPDATER_INSTALL_SUPPORTED, |v| {
+                        .when(!UPDATER_INSTALL_SUPPORTED, |v| {
                             v.child(secondary("发布页", move || {
                                 spawn(async move {
                                     if !nsh_core::element::open_url(RELEASES_PAGE).await {
@@ -4074,7 +4425,7 @@ pub fn update_section(s: Studio) -> View {
                         && extra_count == 0,
                     |v| v.child(line("全部已是最新版本", 12., t.subtle)),
                 )
-                .when(!NSH_UPDATER_INSTALL_SUPPORTED, |v| {
+                .when(!UPDATER_INSTALL_SUPPORTED, |v| {
                     v.child(
                         raw_line(
                             format!(
@@ -4089,7 +4440,7 @@ pub fn update_section(s: Studio) -> View {
                     )
                 })
                 .when_some(
-                    (NSH_UPDATER_INSTALL_SUPPORTED && snap.error.is_empty())
+                    (UPDATER_INSTALL_SUPPORTED && snap.error.is_empty())
                         .then_some(app_available)
                         .flatten(),
                     |v, rel| {
@@ -4111,14 +4462,14 @@ pub fn update_section(s: Studio) -> View {
                 segments(
                     &["正式版", "测试版"],
                     move || {
-                        if !NSH_UPDATER_INSTALL_SUPPORTED {
+                        if !UPDATER_INSTALL_SUPPORTED {
                             1
                         } else {
                             s.prefs.with(|p| usize::from(p.updater.channel == "beta"))
                         }
                     },
                     move |i| {
-                        if !NSH_UPDATER_INSTALL_SUPPORTED {
+                        if !UPDATER_INSTALL_SUPPORTED {
                             return;
                         }
                         s.prefs.update(|p| {
@@ -4128,12 +4479,12 @@ pub fn update_section(s: Studio) -> View {
                 )
                 .w(px(140.))
                 .disabled(move || {
-                    !NSH_UPDATER_INSTALL_SUPPORTED
+                    !UPDATER_INSTALL_SUPPORTED
                         || s.update_check.with(|u| u.checking || u.downloading)
                 }),
             )
-            .tooltip(tip(if NSH_UPDATER_INSTALL_SUPPORTED {
-                    "选择稳定版或测试版更新通道；原生测试版独立校验资产归属，绝不会误装正式版安装包。"
+            .tooltip(tip(if UPDATER_INSTALL_SUPPORTED {
+                    "选择正式版或测试版更新通道，安装包在下载与安装前均会完成签名与 SHA-256 校验。"
                 } else {
                     "原生测试版当前锁定测试通道（软件本体独立通道筹备中，绝不会误拉或覆盖正式版）。"
                 })),
@@ -4432,13 +4783,13 @@ pub fn update_dialog(s: Studio) -> View {
                 );
             } else if snap.ready_path.is_some() {
                 app_sec = app_sec.child(line(
-                    if NSH_UPDATER_INSTALL_SUPPORTED {
+                    if UPDATER_INSTALL_SUPPORTED {
                         "安装包已完成 SHA-256 完整性校验，点击「立即安装」启动安装程序。"
                     } else {
                         NSH_UPDATER_DISABLED_REASON
                     },
                     12.,
-                    if !NSH_UPDATER_INSTALL_SUPPORTED {
+                    if !UPDATER_INSTALL_SUPPORTED {
                         if dark() { 0xf59e0b } else { 0xb45309 }
                     } else if dark() {
                         t.success
@@ -4493,7 +4844,7 @@ pub fn update_dialog(s: Studio) -> View {
                     v.child(secondary("取消下载", move || cancel_update_download(s)))
                 })
                 .when(
-                    !snap.downloading && snap.ready_path.is_some() && NSH_UPDATER_INSTALL_SUPPORTED,
+                    !snap.downloading && snap.ready_path.is_some() && UPDATER_INSTALL_SUPPORTED,
                     |v| {
                         v.child(
                             button(
@@ -4512,7 +4863,7 @@ pub fn update_dialog(s: Studio) -> View {
                 .when(
                     !snap.downloading
                         && snap.ready_path.is_none()
-                        && NSH_UPDATER_INSTALL_SUPPORTED
+                        && UPDATER_INSTALL_SUPPORTED
                         && has_package,
                     |v| {
                         v.child(button("下载更新", true, move || {
@@ -5284,7 +5635,14 @@ pub fn diagnostics_panel(s: Studio) -> View {
                                 return;
                             };
                             let Some(root) = effective_data_dir() else {
-                                s.message.set("无法定位测试版日志目录".into());
+                                s.message.set(
+                                    if crate::identity::IS_BETA {
+                                        "无法定位测试版日志目录"
+                                    } else {
+                                        "无法定位日志目录"
+                                    }
+                                    .into(),
+                                );
                                 return;
                             };
                             let dir = root.join(LOGS_DIR);
@@ -5448,12 +5806,27 @@ pub fn diagnostics_panel(s: Studio) -> View {
                 .child(group("重置数据").pt(px(0.)).pb(px(6.)))
                 .child(row(
                     "重置全部数据",
-                    danger_button("重置测试版数据", move || {
-                        s.modal.set(Some(RESET_DATA_DIALOG));
-                    }),
+                    danger_button(
+                        if crate::identity::IS_BETA {
+                            "重置测试版数据"
+                        } else {
+                            "重置数据"
+                        },
+                        move || {
+                            s.modal.set(Some(RESET_DATA_DIALOG));
+                        },
+                    ),
                 ))
                 .child(
-                    line("清空测试版设置、历史记录、已安装插件和本地模型等全部本地数据，恢复到刚安装时的状态；已保存的 API 密钥/凭据与正式版数据不受影响。不可撤销，请谨慎操作。", 12., t.subtle)
+                    line(
+                        if crate::identity::IS_BETA {
+                            "清空测试版设置、历史记录、已安装插件和本地模型等全部本地数据，恢复到刚安装时的状态；已保存的 API 密钥/凭据与正式版数据不受影响。不可撤销，请谨慎操作。"
+                        } else {
+                            "清空设置、历史记录、已安装插件和本地模型等全部本地数据，恢复到刚安装时的状态；已保存的 API 密钥/凭据不受影响。不可撤销，请谨慎操作。"
+                        },
+                        12.,
+                        t.subtle,
+                    )
                         .line_height(nsh_core::LineHeight::Multiple(1.5)),
                 ),
         )
@@ -5968,7 +6341,15 @@ pub fn clear_logs_dialog(s: Studio) -> View {
     view()
         .child(
             view().px(px(20.)).py(px(16.)).child(
-                line("将清空测试版全部诊断日志，包括正文日志。此操作不可撤销。", 13.5, t.subtle)
+                line(
+                    if crate::identity::IS_BETA {
+                        "将清空测试版全部诊断日志，包括正文日志。此操作不可撤销。"
+                    } else {
+                        "将清空全部诊断日志，包括正文日志。此操作不可撤销。"
+                    },
+                    13.5,
+                    t.subtle,
+                )
                     .line_height(nsh_core::LineHeight::Multiple(1.6)),
             ),
         )
@@ -6020,7 +6401,15 @@ pub fn reset_data_dialog(s: Studio) -> View {
                 .py(px(16.))
                 .gap(px(10.))
                 .child(
-                    line("将清空测试版设置、历史记录、已安装插件和本地模型等全部本地数据，恢复到刚安装时的状态；已保存的 API 密钥/凭据与正式版数据不受影响。此操作不可撤销。", 13.5, t.subtle)
+                    line(
+                        if crate::identity::IS_BETA {
+                            "将清空测试版设置、历史记录、已安装插件和本地模型等全部本地数据，恢复到刚安装时的状态；已保存的 API 密钥/凭据与正式版数据不受影响。此操作不可撤销。"
+                        } else {
+                            "将清空设置、历史记录、已安装插件和本地模型等全部本地数据，恢复到刚安装时的状态；已保存的 API 密钥/凭据不受影响。此操作不可撤销。"
+                        },
+                        13.5,
+                        t.subtle,
+                    )
                         .line_height(nsh_core::LineHeight::Multiple(1.6)),
                 )
                 .child(when(
@@ -6066,9 +6455,16 @@ pub fn reset_data_dialog(s: Studio) -> View {
                                 return;
                             }
                             let (Some(default_root), Some(active_root)) =
-                                (nsh_core::element::data_dir(), effective_data_dir())
+                                (default_data_dir(), effective_data_dir())
                             else {
-                                err_msg.set("无法定位测试版数据目录".into());
+                                err_msg.set(
+                                    if crate::identity::IS_BETA {
+                                        "无法定位测试版数据目录"
+                                    } else {
+                                        "无法定位数据目录"
+                                    }
+                                    .into(),
+                                );
                                 return;
                             };
                             // 重置开始前立即作废并取消在途云端热词同步及防抖定时器，避免异步重置窗口内写回旧配置。
@@ -6092,7 +6488,17 @@ pub fn reset_data_dialog(s: Studio) -> View {
                                 .and_then(|r| r);
                                 match res {
                                     Ok(()) => {
-                                        let fresh = crate::settings::fresh_install_preferences(true);
+                                        let mut fresh = crate::settings::fresh_install_preferences(true);
+                                        if let Some(dir) = crate::services::directory()
+                                            && let Ok(discovered) =
+                                                crate::services::scan_saved_keys_in_vault(&dir, &fresh)
+                                            && !discovered.is_empty()
+                                        {
+                                            crate::services::apply_discovered_saved_keys_initial(
+                                                &mut fresh,
+                                                &discovered,
+                                            );
+                                        }
                                         nsh_core::storage::Storage::remove_item("preferences");
                                         s.history.reset_all();
                                         // 先清空内存中的初始化错误与旧偏好再解除只读保护，避免解冻瞬间触发的 effect 将旧配置回写磁盘。
@@ -6132,7 +6538,14 @@ pub fn reset_data_dialog(s: Studio) -> View {
                                             ));
                                         } else {
                                             s.modal.set(Some(crate::onboarding::DIALOG));
-                                            s.message.set("测试版本地数据已重置".into());
+                                            s.message.set(
+                                                if crate::identity::IS_BETA {
+                                                    "测试版本地数据已重置"
+                                                } else {
+                                                    "本地数据已重置"
+                                                }
+                                                .into(),
+                                            );
                                         }
                                     }
                                     Err(err) => {
@@ -6337,8 +6750,14 @@ mod tests {
         std::fs::write(default_root.join("model-packs/m.bin"), b"weights").unwrap();
         std::fs::write(default_root.join("connectors/p.json"), b"{}").unwrap();
 
-        // 禁止迁移到正式版目录或自身子目录。
-        assert!(resolve_target_root(&prod_dir, &default_root, &default_root).is_err());
+        // Beta 隔离模式禁止迁移到正式版目录；正式版模式允许迁移到空的 SayItData；所有模式均禁止自身子目录。
+        assert!(resolve_target_root_for_mode(&prod_dir, &default_root, &default_root, true).is_err());
+        if !crate::identity::IS_BETA {
+            assert_eq!(
+                resolve_target_root(&prod_dir, &default_root, &default_root).unwrap(),
+                canonical_or_lexical(&prod_dir)
+            );
+        }
         let nested = default_root.join("sub");
         std::fs::create_dir_all(&nested).unwrap();
         assert!(resolve_target_root(&nested, &default_root, &default_root).is_err());
@@ -6405,7 +6824,11 @@ mod tests {
         );
         assert!(expected_dst.join("logs/app.log").is_file());
         assert!(expected_dst.join("model-packs/m.bin").is_file());
-        assert!(crate::mcp::verify_beta_root_marker(&expected_dst).is_ok());
+        if crate::identity::IS_BETA {
+            assert!(crate::mcp::verify_beta_root_marker(&expected_dst).is_ok());
+        } else {
+            assert!(!expected_dst.join(crate::mcp::BETA_ROOT_MARKER_FILE).exists());
+        }
         assert!(!expected_dst.join("credentials").exists());
         assert!(default_root.join("credentials/vault.enc").is_file());
         // 旧目录 MCP 授权已立即撤回
@@ -6427,8 +6850,9 @@ mod tests {
         assert!(default_root.join("credentials/vault.enc").is_file());
 
         // Windows 2 字符盘符预览与规范化一致
-        assert_eq!(preview_target_root("D:", &default_root), r"D:\SayItBetaData");
-        assert_eq!(preview_target_root(r"D:\", &default_root), r"D:\SayItBetaData");
+        let expected_drive = format!(r"D:\{}", CUSTOM_ROOT_SUBDIR);
+        assert_eq!(preview_target_root("D:", &default_root), expected_drive);
+        assert_eq!(preview_target_root(r"D:\", &default_root), expected_drive);
         #[cfg(windows)]
         assert!(normalize_user_input_path("D:").is_absolute());
 
@@ -6454,15 +6878,41 @@ mod tests {
             assert!(lock_attempt.is_err(), "active writer must block migration");
         }
 
-        // 2. 不依赖目录名黑名单：包含正式版特征文件的普通目录必须被归属校验与目标校验拒绝
+        // 2. Beta 隔离策略不依赖目录名黑名单：包含正式版特征文件的普通目录必须被归属校验与目标校验拒绝
         std::fs::write(disguised_prod.join("say-it-state.json"), b"{}").unwrap();
         assert!(verify_beta_owned_root(&disguised_prod, &default_root, false).is_err());
-        assert!(resolve_target_root(&disguised_prod, &default_root, &default_root).is_err());
+        assert!(
+            resolve_target_root_for_mode(&disguised_prod, &default_root, &default_root, true)
+                .is_err()
+        );
 
-        // 3. 来源不明（缺归属标记）的自定义目录在重置时绝不允许被清理任何文件
+        // 2b. 正式版模式通过 data-root.json 无缝沿用已有 formal SayItData 目录（含 say-it-state.json 且无 Beta 标记）
+        if !crate::identity::IS_BETA {
+            let formal_parent = temp_dir("dataroot-formal-custom");
+            let formal_data = formal_parent.join("SayItData");
+            std::fs::create_dir_all(&formal_data).unwrap();
+            std::fs::write(formal_data.join("say-it-state.json"), b"{}").unwrap();
+            let ptr = serde_json::to_vec_pretty(&PointerFile {
+                root: formal_data.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+            std::fs::write(default_root.join(POINTER_FILE), ptr).unwrap();
+            assert_eq!(
+                resolve_initial_active_root(&default_root),
+                canonical_or_lexical(&formal_data)
+            );
+            let formal_status = load_data_root_status(&default_root, &formal_data);
+            assert!(formal_status.is_custom);
+            assert!(!formal_status.restart_required);
+            assert!(formal_status.fallback_notice.is_none());
+            std::fs::remove_file(default_root.join(POINTER_FILE)).unwrap();
+            let _ = std::fs::remove_dir_all(&formal_parent);
+        }
+
+        // 3. Beta 隔离策略下，来源不明（缺归属标记）的自定义目录在重置时绝不允许被清理任何文件
         std::fs::create_dir_all(unowned_dir.join("logs")).unwrap();
         std::fs::write(unowned_dir.join("logs/keep.log"), b"do-not-delete").unwrap();
-        assert!(reset_isolated_test_data(&default_root, &unowned_dir).is_err());
+        assert!(reset_isolated_test_data_for_mode(&default_root, &unowned_dir, true).is_err());
         assert_eq!(
             std::fs::read(unowned_dir.join("logs/keep.log")).unwrap(),
             b"do-not-delete"
@@ -6740,6 +7190,7 @@ mod tests {
         };
         let summary = format_diagnostic_summary(&prefs, Some(&stat));
         assert!(summary.contains("SayIt 诊断摘要"));
+        assert_eq!(summary.contains("NSH Beta"), crate::identity::IS_BETA);
         assert!(summary.contains("Qwen3-ASR-0.6B"));
         assert!(summary.contains("加载耗时 420 ms，预热 180 ms"));
         assert!(summary.contains(r"C:\Users\<user>\driver"));
@@ -6825,11 +7276,153 @@ mod tests {
             &"a".repeat(64)
         )
         .is_err());
-        let _ = std::fs::remove_dir_all(&dir);
 
-        // 版本号与产品身份不得冒用正式版 tauri.conf.json。
-        assert_eq!(crate::ID, NSH_UPDATER_PRODUCT_ID);
-        assert!(app_version().contains("nsh-beta"));
-        assert_ne!(app_version(), parity_base_version());
+        if crate::identity::IS_BETA {
+            // 测试版隔离模式：版本号与产品身份不得冒用正式版 tauri.conf.json。
+            assert_eq!(crate::ID, NSH_UPDATER_PRODUCT_ID);
+            assert!(app_version().contains("nsh-beta"));
+            assert_ne!(app_version(), parity_base_version());
+            assert!(validate_update_download(&wire_prod).is_err());
+        } else {
+            // 正式版模式：对齐正式产品身份与版本号，允许官方安装包通过校验，并拦截测试版隔离资产。
+            assert_eq!(crate::ID, "com.henjicc.sayit");
+            assert_eq!(app_version(), parity_base_version());
+            assert!(validate_asset_ownership("com.henjicc.sayit", "stable", &prod_name).is_ok());
+            assert!(validate_asset_ownership("com.henjicc.sayit", "beta", &prod_name).is_ok());
+            assert!(
+                validate_asset_ownership("com.henjicc.sayit", "stable", &valid_beta_name).is_err()
+            );
+            assert!(
+                validate_asset_ownership(NSH_UPDATER_PRODUCT_ID, "stable", &prod_name).is_err()
+            );
+            assert!(validate_update_download(&wire_prod).is_ok());
+            assert!(
+                validate_update_install(
+                    "com.henjicc.sayit",
+                    &dir,
+                    &prod_name,
+                    11,
+                    &"a".repeat(64)
+                )
+                .is_ok()
+            );
+            assert!(
+                validate_update_install(
+                    "com.henjicc.sayit",
+                    &dir,
+                    &valid_beta_name,
+                    11,
+                    &"a".repeat(64)
+                )
+                .is_err()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disabled_plugin_markers_migrate_with_data_dir_and_formal_artifacts_delete_on_reset() {
+        let _serial = test_data_root_lock();
+        let _restore_slot = RootSlotRestore::capture();
+        let default_root = temp_dir("dataroot-disabled-default");
+        let target_parent = temp_dir("dataroot-disabled-custom");
+        std::fs::create_dir_all(default_root.join("credentials")).unwrap();
+        std::fs::write(default_root.join("credentials/vault.enc"), b"keep-vault").unwrap();
+        std::fs::write(default_root.join("disabled-official.demo"), b"").unwrap();
+
+        let cancel = crate::cancellation::CancellationFlag::new(false);
+        let outcome = migrate_test_data_root(
+            &default_root,
+            &default_root,
+            &target_parent,
+            &cancel,
+            |_, _| {},
+        )
+        .unwrap();
+        let custom_dir = outcome.status.configured_root.clone();
+        assert!(custom_dir.join("disabled-official.demo").is_file());
+        assert!(!default_root.join("disabled-official.demo").exists());
+
+        // 恢复默认目录时，旧默认目录遗留的 disabled-stale 被安全备份而非复活。
+        std::fs::write(default_root.join("disabled-stale"), b"").unwrap();
+        let restored = migrate_test_data_root(
+            &default_root,
+            &custom_dir,
+            &default_root,
+            &cancel,
+            |_, _| {},
+        )
+        .unwrap();
+        assert!(default_root.join("disabled-official.demo").is_file());
+        assert!(!default_root.join("disabled-stale").exists());
+        assert!(
+            restored
+                .backup_dir
+                .as_ref()
+                .is_some_and(|dir| dir.join("disabled-stale").is_file())
+        );
+
+        // 正式版重置：清理所有正式版残留隐私与升级文件以及 disabled-*，保留 credentials/ 与 data-root.json。
+        let reset_default = temp_dir("reset-formal-default");
+        let reset_active = temp_dir("reset-formal-active");
+        std::fs::create_dir_all(reset_default.join("credentials")).unwrap();
+        std::fs::write(reset_default.join("credentials/vault.enc"), b"keep-vault").unwrap();
+        std::fs::write(
+            reset_default.join(POINTER_FILE),
+            serde_json::to_vec(&PointerFile {
+                root: reset_active.to_string_lossy().into_owned(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        for name in [
+            "say-it-state.json",
+            "say-it-state.json.bak",
+            "history.sqlite3.pre-native-upgrade.bak",
+            "history.sqlite3.pre-native-upgrade.bak-wal",
+            "model-hashes.json",
+            "disabled-official.demo",
+        ] {
+            std::fs::write(reset_active.join(name), b"sensitive").unwrap();
+            std::fs::write(reset_default.join(name), b"sensitive-default").unwrap();
+        }
+        reset_isolated_test_data_for_mode(&reset_default, &reset_active, false).unwrap();
+        for name in [
+            "say-it-state.json",
+            "say-it-state.json.bak",
+            "history.sqlite3.pre-native-upgrade.bak",
+            "history.sqlite3.pre-native-upgrade.bak-wal",
+            "model-hashes.json",
+            "disabled-official.demo",
+        ] {
+            assert!(!reset_active.join(name).exists(), "{name} should be removed from active");
+            assert!(!reset_default.join(name).exists(), "{name} should be removed from default");
+        }
+        assert!(reset_default.join("credentials/vault.enc").is_file());
+        assert!(reset_default.join(POINTER_FILE).is_file());
+
+        // 指向外部文件的符号链接不得被跟踪或破坏原文件。
+        let outside = temp_dir("reset-formal-outside");
+        let target_secret = outside.join("precious.json");
+        std::fs::write(&target_secret, b"keep-outside").unwrap();
+        let link_state = reset_active.join("say-it-state.json");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target_secret, &link_state).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target_secret, &link_state).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if linked {
+            reset_isolated_test_data_for_mode(&reset_default, &reset_active, false).unwrap();
+            assert_eq!(std::fs::read(&target_secret).unwrap(), b"keep-outside");
+            assert!(std::fs::symlink_metadata(&link_state).is_ok());
+            let _ = std::fs::remove_file(&link_state);
+        }
+
+        let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(&default_root);
+        let _ = std::fs::remove_dir_all(&target_parent);
+        let _ = std::fs::remove_dir_all(&reset_default);
+        let _ = std::fs::remove_dir_all(&reset_active);
     }
 }

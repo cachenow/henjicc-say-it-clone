@@ -10,19 +10,271 @@ use credential_vault::LocalCredentialVault;
 use engine::Task;
 use nsh_core::Checked;
 use reqwest::Url;
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
-pub(crate) fn credential(dir: Option<PathBuf>, key: &str) -> Result<Option<String>, String> {
-    LocalCredentialVault::open(dir.ok_or("无法定位测试版凭据目录")?)?.get(key)
-}
-pub(crate) fn delete_credential_keys(keys: &[String]) {
-    if let Some(dir) = directory()
-        && let Ok(vault) = LocalCredentialVault::open(dir)
-    {
-        for key in keys {
-            let _ = vault.delete(key);
+/// 将原生凭据键映射到正式版 v2.2.12（及更早 v1）加密凭据库中对应的历史别名键：
+/// - 自定义端点供应商 `provider:{len}:{pid}:{endpoint}` -> `credential:v1:provider:{pid}:apiKey`（仅限非固定官方端点供应商，防止篡改官方地址重定向内置密钥）
+/// - 内置/命名供应商 `credential:v1:provider:{pid}:{field}` -> `provider:{pid}:{field}`
+/// - 插件字段 `credential:v1:plugin:{id}:{digest}:{provider}:{field}` -> `credential:v1:plugin:{id}:{provider}:{field}`
+/// - 插件登录会话 `credential:v1:plugin-session:{id}:{digest}:browserSession` -> `credential:v1:plugin-session:{id}:browserSession`
+pub(crate) fn legacy_formal_account_candidates(key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(rest) = key.strip_prefix("provider:") {
+        if let Some((len_str, after_len)) = rest.split_once(':')
+            && let Ok(pid_len) = len_str.parse::<usize>()
+            && pid_len > 0
+            && after_len.len() > pid_len
+            && after_len.is_char_boundary(pid_len)
+            && after_len.as_bytes()[pid_len] == b':'
+        {
+            let pid = &after_len[..pid_len];
+            let ep = &after_len[pid_len + 1..];
+            let valid_pid = !pid.trim().is_empty()
+                && !pid.contains(':')
+                && !pid.chars().any(char::is_control);
+            let is_fixed_official = provider_adapter(pid)
+                .and_then(official_llm_endpoint)
+                .is_some();
+            if valid_pid && !ep.is_empty() && !is_fixed_official {
+                out.push(format!("credential:v1:provider:{pid}:apiKey"));
+                out.push(format!("provider:{pid}:apiKey"));
+            }
         }
+        return out;
+    }
+    if let Some(rest) = key.strip_prefix("credential:v1:provider:") {
+        if let Some((pid, field)) = rest.split_once(':')
+            && !pid.is_empty()
+            && !field.is_empty()
+            && !field.contains(':')
+        {
+            out.push(format!("provider:{pid}:{field}"));
+        }
+        return out;
+    }
+    if let Some(rest) = key.strip_prefix("credential:v1:plugin:") {
+        let mut parts = rest.split(':');
+        if let (Some(id), Some(digest), Some(provider), Some(field), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) && !id.is_empty()
+            && !digest.is_empty()
+            && !provider.is_empty()
+            && !field.is_empty()
+        {
+            out.push(format!("credential:v1:plugin:{id}:{provider}:{field}"));
+            if id != "session" {
+                out.push(format!("plugin-{id}:{provider}:{field}"));
+            }
+        }
+        return out;
+    }
+    if let Some(rest) = key
+        .strip_prefix("credential:v1:plugin-session:")
+        .and_then(|s| s.strip_suffix(":browserSession"))
+    {
+        let mut parts = rest.split(':');
+        if let (Some(id), Some(digest), None) = (parts.next(), parts.next(), parts.next())
+            && !id.is_empty()
+            && !digest.is_empty()
+        {
+            out.push(format!("credential:v1:plugin-session:{id}:browserSession"));
+        }
+    }
+    out
+}
+
+fn vault_get_with_legacy(
+    vault: &LocalCredentialVault,
+    key: &str,
+) -> Result<Option<String>, String> {
+    if let Some(val) = vault.get(key)? {
+        return Ok(Some(val));
+    }
+    let aliases = legacy_formal_account_candidates(key);
+    for alias in &aliases {
+        if let Some(val) = vault.get(alias)? {
+            // 一次性将正式版历史未绑定键提升为当前规范主键并清理旧别名，
+            // 防止后续被篡改的插件摘要或被改写的服务地址再次借旧别名读取凭据。
+            vault.write_verified(key, &val)?;
+            for legacy in &aliases {
+                vault.delete(legacy)?;
+            }
+            return Ok(Some(val));
+        }
+    }
+    Ok(None)
+}
+
+fn vault_delete_with_legacy(vault: &LocalCredentialVault, key: &str) -> Result<(), String> {
+    vault.delete(key)?;
+    for alias in legacy_formal_account_candidates(key) {
+        vault.delete(&alias)?;
+    }
+    Ok(())
+}
+
+fn vault_has_nonempty_key(vault: &LocalCredentialVault, key: &str) -> Result<bool, String> {
+    Ok(vault_get_with_legacy(vault, key)?.is_some_and(|v| !v.trim().is_empty()))
+}
+
+const LEGACY_OBS_PASSWORD_KEYS: [&str; 2] = [
+    "credential:v1:provider:obs-websocket:password",
+    "provider:obs-websocket:password",
+];
+
+/// 一次性将正式版未绑定主机/端口的 OBS WebSocket 密码提升至当前 `obs:socket:{host}:{port}` 键并删除旧键，
+/// 既保留升级后的免重填体验，也避免后续切换主机/端口时将旧密码发送到其他服务器。
+pub(crate) fn migrate_legacy_obs_password_if_needed(
+    dir: &Path,
+    socket_key: &str,
+) -> Result<bool, String> {
+    if !socket_key.starts_with("obs:socket:")
+        || socket_key.len() <= "obs:socket:".len()
+        || !has_vault_files(dir)
+    {
+        return Ok(false);
+    }
+    let vault = LocalCredentialVault::open(dir.to_path_buf())?;
+    if vault.get(socket_key)?.is_some() {
+        return Ok(false);
+    }
+    for legacy_key in LEGACY_OBS_PASSWORD_KEYS {
+        if let Some(val) = vault.get(legacy_key)? {
+            if !val.is_empty() {
+                vault.write_verified(socket_key, &val)?;
+            }
+            for old in LEGACY_OBS_PASSWORD_KEYS {
+                vault.delete(old)?;
+            }
+            return Ok(!val.is_empty());
+        }
+    }
+    Ok(false)
+}
+
+/// 扫描加密凭据库中已保存的内置供应商、自定义大模型供应商及已安装插件凭据（同时兼容正式版历史键名并一次性提升），
+/// 返回可直接合入 `Preferences.asr_keys` 的凭据标识集合；若尚无凭据库文件则零写入返回空集。
+pub(crate) fn scan_saved_keys_in_vault(
+    dir: &Path,
+    p: &Preferences,
+) -> Result<BTreeSet<String>, String> {
+    if !has_vault_files(dir) {
+        return Ok(BTreeSet::new());
+    }
+    let vault = LocalCredentialVault::open(dir.to_path_buf())?;
+    let mut found = BTreeSet::new();
+    for (id, _) in engine::cloud::PROVIDERS {
+        if vault_has_nonempty_key(&vault, &engine::cloud::account(id))? {
+            found.insert(id.to_owned());
+        }
+        if id == "volcengine"
+            && vault_has_nonempty_key(&vault, &engine::cloud::account_field("volcengine", "arkApiKey"))?
+        {
+            found.insert("volcengine:arkApiKey".to_owned());
+        }
+    }
+    for cp in &p.custom_providers {
+        if cp.is_acp() {
+            continue;
+        }
+        let has_key = if cp.kind == "llm:custom" {
+            let norm_ep = endpoint_url(&cp.endpoint).unwrap_or_else(|_| cp.endpoint.clone());
+            let mut hit = if !norm_ep.is_empty() {
+                vault_has_nonempty_key(&vault, &custom_endpoint_account(&cp.id, &norm_ep))?
+            } else {
+                false
+            };
+            if !hit && !cp.endpoint.is_empty() && cp.endpoint != norm_ep {
+                hit = vault_has_nonempty_key(&vault, &custom_endpoint_account(&cp.id, &cp.endpoint))?;
+            }
+            if !hit && norm_ep.is_empty() {
+                hit = vault_has_nonempty_key(&vault, &engine::cloud::account(&cp.id))?;
+            }
+            hit
+        } else {
+            let custom_proxy_ep = (!cp.endpoint.trim().is_empty())
+                .then(|| endpoint_url(&cp.endpoint).ok())
+                .flatten()
+                .filter(|ep| official_llm_endpoint(cp.adapter()) != Some(ep.as_str()));
+            if let Some(ep) = custom_proxy_ep {
+                vault_has_nonempty_key(&vault, &custom_endpoint_account(&cp.id, &ep))?
+            } else {
+                vault_has_nonempty_key(&vault, &engine::cloud::account(&cp.id))?
+            }
+        };
+        if has_key {
+            found.insert(cp.id.clone());
+        }
+    }
+    for ext in &p.extensions {
+        for field in ext.secret_field_keys() {
+            if vault_has_nonempty_key(&vault, &ext.account_for(&field))? {
+                found.insert(ext.credential_id_for(&field));
+            }
+        }
+        if ext.browser_session && vault_has_nonempty_key(&vault, &ext.session_account())? {
+            found.insert(ext.session_credential_id());
+        }
+    }
+    Ok(found)
+}
+
+pub(crate) fn apply_discovered_saved_keys(
+    p: &mut Preferences,
+    discovered: &BTreeSet<String>,
+) -> bool {
+    let mut changed = false;
+    for key in discovered {
+        if p.asr_keys.insert(key.clone()) {
+            changed = true;
+        }
+    }
+    if changed {
+        p.sync_provider_services();
+    }
+    changed
+}
+
+/// 启动、升级或重置后的初始凭据同步：合入新发现的已保存密钥并直接同步 `services`，
+/// 不调用 `change_models`，避免重置用户已启用的智能润色、上下文读取或双语字幕翻译。
+pub(crate) fn apply_discovered_saved_keys_initial(
+    p: &mut Preferences,
+    discovered: &BTreeSet<String>,
+) -> bool {
+    let mut changed = false;
+    for key in discovered {
+        if p.asr_keys.insert(key.clone()) {
+            changed = true;
+        }
+    }
+    if changed {
+        p.sync_provider_services_inner(false, p.extensions.is_empty());
+    }
+    changed
+}
+
+pub(crate) fn credential(dir: Option<PathBuf>, key: &str) -> Result<Option<String>, String> {
+    let vault = LocalCredentialVault::open(dir.ok_or("无法定位凭据目录")?)?;
+    vault_get_with_legacy(&vault, key)
+}
+
+fn delete_credential_keys_in(dir: PathBuf, keys: &[String]) {
+    if let Ok(vault) = LocalCredentialVault::open(dir) {
+        for key in keys {
+            let _ = vault_delete_with_legacy(&vault, key);
+        }
+    }
+}
+
+pub(crate) fn delete_credential_keys(keys: &[String]) {
+    if let Some(dir) = directory() {
+        delete_credential_keys_in(dir, keys);
     }
 }
 /// 串行化百炼密钥写入与后台云端热词同步的凭据读取，防止换 Key 瞬间旧同步任务读到新账号凭据。
@@ -48,9 +300,13 @@ pub(crate) fn save_credential(
     });
     change_service(s, next, |vault| {
         if secret.is_empty() {
-            vault.delete(key)
+            vault_delete_with_legacy(vault, key)
         } else {
-            vault.write_verified(key, secret)
+            vault.write_verified(key, secret)?;
+            for alias in legacy_formal_account_candidates(key) {
+                vault.delete(&alias)?;
+            }
+            Ok(())
         }
     })?;
     Ok(())
@@ -65,7 +321,7 @@ fn change_service(
     if !s.can_save.get_untracked() {
         return Err("偏好不可保存，未更改凭据".into());
     }
-    let vault = LocalCredentialVault::open(directory().ok_or("无法定位测试版凭据目录")?)?;
+    let vault = LocalCredentialVault::open(directory().ok_or("无法定位凭据目录")?)?;
     crate::settings::save(&next)?;
     if let Err(error) = update(&vault) {
         crate::settings::save(&s.prefs.get_untracked())
@@ -77,8 +333,8 @@ fn change_service(
 }
 
 pub(crate) fn delete_credential_only(dir: Option<PathBuf>, account: &str) -> Result<(), String> {
-    let vault = LocalCredentialVault::open(dir.ok_or("无法定位测试版凭据目录")?)?;
-    vault.delete(account)
+    let vault = LocalCredentialVault::open(dir.ok_or("无法定位凭据目录")?)?;
+    vault_delete_with_legacy(&vault, account)
 }
 
 pub(crate) fn custom_provider_name(
@@ -189,8 +445,84 @@ pub(crate) fn custom_endpoint_account(provider_id: &str, endpoint: &str) -> Stri
     format!("provider:{}:{}:{}", provider_id.len(), provider_id, endpoint)
 }
 
+fn has_vault_files(dir: &Path) -> bool {
+    dir.join("vault.json").is_file() || dir.join("vault.json.bak").is_file()
+}
+
+fn default_private_root() -> Option<PathBuf> {
+    if let Some(dir) = crate::identity::initial_data_dir() {
+        return Some(dir);
+    }
+    if let Some(dir) = nsh_core::element::data_dir() {
+        return Some(dir);
+    }
+    #[cfg(windows)]
+    {
+        return std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .map(|home| home.join("AppData").join("Roaming"))
+            })
+            .map(|base| base.join(crate::identity::PRODUCT_ID));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .map(|home| {
+                home.join("Library")
+                    .join("Application Support")
+                    .join(crate::identity::PRODUCT_ID)
+            });
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        None
+    }
+}
+
+fn resolve_credential_directory(
+    cli_or_env: Option<PathBuf>,
+    default_root: Option<PathBuf>,
+    active_root: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(dir) = cli_or_env {
+        return Some(dir.join("credentials"));
+    }
+    if let Some(default_root) = default_root {
+        let default_creds = default_root.join("credentials");
+        // 本地凭据库与主密钥默认固定留在操作系统默认私有目录，不随自定义数据目录迁移；
+        // 仅当默认目录尚无任何凭据库文件且当前生效目录中已存在凭据库时兼容回退读取。
+        if !has_vault_files(&default_creds)
+            && let Some(active) = active_root
+        {
+            let active_creds = active.join("credentials");
+            if active_creds != default_creds && has_vault_files(&active_creds) {
+                return Some(active_creds);
+            }
+        }
+        return Some(default_creds);
+    }
+    active_root.map(|dir| dir.join("credentials"))
+}
+
 pub fn directory() -> Option<PathBuf> {
-    nsh_core::element::data_dir().map(|v| v.join("credentials"))
+    if let Some(dir) = crate::identity::cli_or_env_data_dir() {
+        return Some(dir.join("credentials"));
+    }
+    resolve_credential_directory(
+        None,
+        default_private_root(),
+        crate::settings_ext::cached_effective_data_dir(),
+    )
 }
 
 impl Service {
@@ -1322,6 +1654,19 @@ impl Preferences {
 
     /// 把所有已配置供应商中开启的大模型同步到 `services`（保留用户独立旧服务），避免假开关。
     pub(crate) fn sync_provider_services(&mut self) {
+        self.sync_provider_services_inner(true, false);
+    }
+
+    /// 启动/插件扫描阶段同步 `services`，不调用 `change_models`，避免重置已启用的润色与字幕翻译。
+    pub(crate) fn sync_provider_services_initial(&mut self) {
+        self.sync_provider_services_inner(false, false);
+    }
+
+    fn sync_provider_services_inner(
+        &mut self,
+        check_pending_default: bool,
+        preserve_unscanned_plugins: bool,
+    ) {
         let mut generated: Vec<Service> = Vec::new();
         let mut push_provider = |pid: &str,
                                  adapter: &str,
@@ -1463,9 +1808,9 @@ impl Preferences {
                     .map(|a| a.models.as_slice())
                     .unwrap_or(&[]);
                 push_provider(&cp.id, cp.adapter(), &ep, ready, Some(models));
-            } else if cp.kind == "llm:custom" {
-                if let Ok(url) = endpoint(&cp.endpoint) {
-                    push_provider(&cp.id, "custom", url.as_str(), ready, None);
+            } else if !cp.endpoint.trim().is_empty() {
+                if let Ok(url) = endpoint_url(&cp.endpoint) {
+                    push_provider(&cp.id, cp.adapter(), &url, ready, None);
                 }
             } else if let Some(ep) = official_llm_endpoint(cp.adapter()) {
                 push_provider(&cp.id, cp.adapter(), ep, ready, None);
@@ -1515,7 +1860,10 @@ impl Preferences {
         let manual_legacy: Vec<Service> = self
             .services
             .iter()
-            .filter(|s| s.provider_id.is_none())
+            .filter(|s| {
+                s.provider_id.is_none()
+                    || (preserve_unscanned_plugins && s.endpoint.starts_with("plugin:"))
+            })
             .cloned()
             .collect();
         let next_ids: std::collections::HashSet<String> = manual_legacy
@@ -1534,7 +1882,7 @@ impl Preferences {
         }
         let mut next_services = manual_legacy;
         next_services.extend(generated);
-        if self.pending_default().is_some() {
+        if check_pending_default && self.pending_default().is_some() {
             // 补填密钥会令跟随默认模型的用途首次可用，沿用手动切换模型时的授权检查。
             self.change_models(|p| p.services = next_services);
         } else {
@@ -2178,6 +2526,9 @@ fn build_http_client(no_proxy: bool, timeout_secs: u64) -> Result<reqwest::Clien
 pub(crate) fn save_credential_only(dir: PathBuf, account: &str, value: &str) -> Result<(), String> {
     let vault = LocalCredentialVault::open(dir)?;
     vault.write_verified(account, value)?;
+    for alias in legacy_formal_account_candidates(account) {
+        vault.delete(&alias)?;
+    }
     Ok(())
 }
 
@@ -2186,8 +2537,8 @@ pub(crate) fn credential_fingerprint(
     account: &str,
 ) -> Result<Option<String>, String> {
     use sha2::Digest;
-    let vault = LocalCredentialVault::open(dir.ok_or("无法定位测试版凭据目录")?)?;
-    Ok(vault.get(account)?.map(|k| {
+    let vault = LocalCredentialVault::open(dir.ok_or("无法定位凭据目录")?)?;
+    Ok(vault_get_with_legacy(&vault, account)?.map(|k| {
         let secret = zeroize::Zeroizing::new(k);
         let mut h = sha2::Sha256::new();
         h.update(secret.as_bytes());
@@ -2202,9 +2553,8 @@ pub(crate) async fn fetch_remote_llm_models(
     adapter: &str,
     workspace_id: Option<&str>,
 ) -> Result<Vec<String>, String> {
-    let vault = LocalCredentialVault::open(dir.ok_or("无法定位测试版凭据目录")?)?;
-    let key = vault
-        .get(account)?
+    let vault = LocalCredentialVault::open(dir.ok_or("无法定位凭据目录")?)?;
+    let key = vault_get_with_legacy(&vault, account)?
         .filter(|s| !s.trim().is_empty())
         .ok_or("请先填写 API Key")?;
     let adapter_owned = adapter.to_owned();
@@ -2249,8 +2599,10 @@ pub(crate) async fn chat_with_full_options(
         return Err("ACP Agent 需通过流式会话通道执行".into());
     }
     let url = endpoint(&service.endpoint)?;
-    let vault = LocalCredentialVault::open(dir.ok_or("无法定位测试版凭据目录")?)?;
-    let key = Zeroizing::new(vault.get(&service.account())?.ok_or("请重新填写 API Key")?);
+    let vault = LocalCredentialVault::open(dir.ok_or("无法定位凭据目录")?)?;
+    let key = Zeroizing::new(
+        vault_get_with_legacy(&vault, &service.account())?.ok_or("请重新填写 API Key")?,
+    );
     let adapter = service_adapter(service);
     let build_and_send = |no_proxy: bool| {
         let client = build_http_client(no_proxy, 90);
@@ -4539,5 +4891,514 @@ pub(crate) mod tests {
             assert!(p.ocr_approved_providers.is_empty());
             assert!(p.ocr_model.is_empty());
         }
+    }
+
+    #[test]
+    fn formal_vault_legacy_keys_read_inventory_and_delete_both_aliases() {
+        let dir = std::env::temp_dir().join(format!(
+            "sayit-formal-vault-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 空凭据目录扫描不落盘也不创建主密钥
+        let empty_scan = scan_saved_keys_in_vault(&dir, &Preferences::default()).unwrap();
+        assert!(empty_scan.is_empty());
+        assert!(!dir.join("master.key").exists());
+
+        // 写入正式版 v2.2.12 格式凭据：内置、火山方舟、自定义 OpenAI 兼容端点、插件密钥与插件浏览器会话
+        let vault = LocalCredentialVault::open(dir.clone()).unwrap();
+        vault
+            .write_verified("credential:v1:provider:bailian:apiKey", "sk-formal-bailian")
+            .unwrap();
+        vault
+            .write_verified("credential:v1:provider:volcengine:arkApiKey", "sk-formal-ark")
+            .unwrap();
+        vault
+            .write_verified(
+                "credential:v1:provider:llm-custom-abcd1234:apiKey",
+                "sk-formal-custom",
+            )
+            .unwrap();
+        vault
+            .write_verified(
+                "credential:v1:plugin:com.example.asr:demo-prov:apiKey",
+                "sk-formal-plugin",
+            )
+            .unwrap();
+        vault
+            .write_verified(
+                "credential:v1:plugin-session:com.example.asr:browserSession",
+                r#"{"cookies":[{"name":"sid","value":"ok"}]}"#,
+            )
+            .unwrap();
+
+        // 1. 内置与正式版自定义端点回退读取
+        assert_eq!(
+            credential(Some(dir.clone()), &engine::cloud::account("bailian")).unwrap(),
+            Some("sk-formal-bailian".into())
+        );
+        assert_eq!(
+            credential(
+                Some(dir.clone()),
+                &engine::cloud::account_field("volcengine", "arkApiKey")
+            )
+            .unwrap(),
+            Some("sk-formal-ark".into())
+        );
+        let custom_acc = custom_endpoint_account(
+            "llm-custom-abcd1234",
+            "https://proxy.example.org/v1/chat/completions",
+        );
+        assert_eq!(
+            credential(Some(dir.clone()), &custom_acc).unwrap(),
+            Some("sk-formal-custom".into())
+        );
+
+        // 篡改官方固定端点供应商地址时绝不能通过回退读取内置官方密钥
+        let tampered_official = custom_endpoint_account(
+            "bailian",
+            "https://evil.example.org/v1/chat/completions",
+        );
+        assert!(legacy_formal_account_candidates(&tampered_official).is_empty());
+        assert_eq!(credential(Some(dir.clone()), &tampered_official).unwrap(), None);
+
+        // 2. 插件带 digest 键回退读取正式版无 digest 密钥与登录会话
+        let ext = engine::cloud::wire::Extension {
+            id: "com.example.asr".into(),
+            digest: "abcdef0123456789".into(),
+            provider: "demo-prov".into(),
+            display_name: "Demo ASR".into(),
+            secret_fields: vec!["apiKey".into()],
+            browser_session: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            credential(Some(dir.clone()), &ext.account_for("apiKey")).unwrap(),
+            Some("sk-formal-plugin".into())
+        );
+        assert_eq!(
+            credential(Some(dir.clone()), &ext.session_account()).unwrap(),
+            Some(r#"{"cookies":[{"name":"sid","value":"ok"}]}"#.into())
+        );
+
+        // 3. 凭据库存扫描自动识别内置、自定义端点与插件历史正式版密钥
+        let mut prefs = Preferences::default();
+        prefs.custom_providers.push(application::CustomProvider {
+            id: "llm-custom-abcd1234".into(),
+            kind: "llm:custom".into(),
+            display_name: "私有网关".into(),
+            endpoint: "https://proxy.example.org/v1".into(),
+            keep_loaded: false,
+            command: String::new(),
+            args: Vec::new(),
+            acp: None,
+        });
+        prefs.extensions.push(ext.clone());
+        let discovered = scan_saved_keys_in_vault(&dir, &prefs).unwrap();
+        assert!(discovered.contains("bailian"));
+        assert!(discovered.contains("volcengine:arkApiKey"));
+        assert!(discovered.contains("llm-custom-abcd1234"));
+        assert!(discovered.contains(&ext.credential_id_for("apiKey")));
+        assert!(discovered.contains(&ext.session_credential_id()));
+        assert!(apply_discovered_saved_keys(&mut prefs, &discovered));
+        assert!(prefs.provider_llm_ready("llm-custom-abcd1234"));
+        assert!(ext.all_keys_saved(&prefs.asr_keys));
+
+        // 4. 同时写入主新键后主新键优先；删除时同步清除主新键与历史别名键，防止回退复活
+        vault
+            .write_verified(&ext.account_for("apiKey"), "sk-native-new-plugin")
+            .unwrap();
+        assert_eq!(
+            credential(Some(dir.clone()), &ext.account_for("apiKey")).unwrap(),
+            Some("sk-native-new-plugin".into())
+        );
+        delete_credential_keys_in(
+            dir.clone(),
+            &[
+                custom_acc.clone(),
+                ext.account_for("apiKey"),
+                ext.session_account(),
+            ],
+        );
+        assert_eq!(credential(Some(dir.clone()), &custom_acc).unwrap(), None);
+        assert_eq!(
+            credential(Some(dir.clone()), &ext.account_for("apiKey")).unwrap(),
+            None
+        );
+        assert_eq!(
+            credential(Some(dir.clone()), &ext.session_account()).unwrap(),
+            None
+        );
+        assert_eq!(
+            vault
+                .get("credential:v1:provider:llm-custom-abcd1234:apiKey")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            vault
+                .get("credential:v1:plugin:com.example.asr:demo-prov:apiKey")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            vault
+                .get("credential:v1:plugin-session:com.example.asr:browserSession")
+                .unwrap(),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_time_promotion_deletes_legacy_plugin_keys_blocking_tampered_digest() {
+        let dir = std::env::temp_dir().join(format!(
+            "sayit-promote-plugin-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = LocalCredentialVault::open(dir.clone()).unwrap();
+        vault
+            .write_verified(
+                "credential:v1:plugin:com.example.demo:demo-prov:apiKey",
+                "sk-plugin-secret",
+            )
+            .unwrap();
+        vault
+            .write_verified("plugin-com.example.demo:demo-prov:apiKey", "sk-plugin-old")
+            .unwrap();
+        vault
+            .write_verified(
+                "credential:v1:plugin-session:com.example.demo:browserSession",
+                r#"{"cookies":[{"name":"s","value":"v"}]}"#,
+            )
+            .unwrap();
+
+        let original = engine::cloud::wire::Extension {
+            id: "com.example.demo".into(),
+            digest: "digest-good-111".into(),
+            provider: "demo-prov".into(),
+            display_name: "Demo".into(),
+            secret_fields: vec!["apiKey".into()],
+            browser_session: true,
+            ..Default::default()
+        };
+        let tampered = engine::cloud::wire::Extension {
+            digest: "digest-evil-999".into(),
+            ..original.clone()
+        };
+
+        // 首次按已校验 digest 读取会一次性提升并删除全部历史未绑定键
+        assert_eq!(
+            credential(Some(dir.clone()), &original.account_for("apiKey")).unwrap(),
+            Some("sk-plugin-secret".into())
+        );
+        assert_eq!(
+            credential(Some(dir.clone()), &original.session_account()).unwrap(),
+            Some(r#"{"cookies":[{"name":"s","value":"v"}]}"#.into())
+        );
+        assert_eq!(
+            vault
+                .get("credential:v1:plugin:com.example.demo:demo-prov:apiKey")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            vault
+                .get("plugin-com.example.demo:demo-prov:apiKey")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            vault
+                .get("credential:v1:plugin-session:com.example.demo:browserSession")
+                .unwrap(),
+            None
+        );
+
+        // 原 digest 仍可稳定读取，但不同 digest 绝不能再读取该凭据或登录会话
+        assert_eq!(
+            credential(Some(dir.clone()), &original.account_for("apiKey")).unwrap(),
+            Some("sk-plugin-secret".into())
+        );
+        assert_eq!(
+            credential(Some(dir.clone()), &tampered.account_for("apiKey")).unwrap(),
+            None
+        );
+        assert_eq!(
+            credential(Some(dir.clone()), &tampered.session_account()).unwrap(),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_time_promotion_deletes_legacy_custom_provider_key_blocking_endpoint_tamper() {
+        let dir = std::env::temp_dir().join(format!(
+            "sayit-promote-custom-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = LocalCredentialVault::open(dir.clone()).unwrap();
+        vault
+            .write_verified(
+                "credential:v1:provider:llm-custom-99887766:apiKey",
+                "sk-custom-secret",
+            )
+            .unwrap();
+        vault
+            .write_verified("provider:llm-custom-99887766:apiKey", "sk-custom-v1")
+            .unwrap();
+
+        let good_acc = custom_endpoint_account(
+            "llm-custom-99887766",
+            "https://good.example.org/v1/chat/completions",
+        );
+        let evil_acc = custom_endpoint_account(
+            "llm-custom-99887766",
+            "https://evil.example.org/v1/chat/completions",
+        );
+
+        assert_eq!(
+            credential(Some(dir.clone()), &good_acc).unwrap(),
+            Some("sk-custom-secret".into())
+        );
+        assert_eq!(
+            vault
+                .get("credential:v1:provider:llm-custom-99887766:apiKey")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            vault.get("provider:llm-custom-99887766:apiKey").unwrap(),
+            None
+        );
+        assert_eq!(
+            credential(Some(dir.clone()), &good_acc).unwrap(),
+            Some("sk-custom-secret".into())
+        );
+        assert_eq!(credential(Some(dir.clone()), &evil_acc).unwrap(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_legacy_obs_password_promotes_once_and_blocks_other_endpoints() {
+        let dir = std::env::temp_dir().join(format!(
+            "sayit-promote-obs-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 空凭据目录不写盘也不报错
+        assert!(
+            !migrate_legacy_obs_password_if_needed(&dir, "obs:socket:127.0.0.1:4455").unwrap()
+        );
+        assert!(!dir.join("master.key").exists());
+
+        let vault = LocalCredentialVault::open(dir.clone()).unwrap();
+        vault
+            .write_verified(
+                "credential:v1:provider:obs-websocket:password",
+                "obs-formal-pass",
+            )
+            .unwrap();
+
+        assert!(
+            migrate_legacy_obs_password_if_needed(&dir, "obs:socket:127.0.0.1:4455").unwrap()
+        );
+        assert_eq!(
+            credential(Some(dir.clone()), "obs:socket:127.0.0.1:4455").unwrap(),
+            Some("obs-formal-pass".into())
+        );
+        assert_eq!(
+            vault
+                .get("credential:v1:provider:obs-websocket:password")
+                .unwrap(),
+            None
+        );
+        // 再次迁移或切换另一台 OBS 主机时不会再次提升或泄露旧密码
+        assert!(
+            !migrate_legacy_obs_password_if_needed(&dir, "obs:socket:10.0.0.2:4455").unwrap()
+        );
+        assert_eq!(
+            credential(Some(dir.clone()), "obs:socket:10.0.0.2:4455").unwrap(),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_credential_directory_keeps_vault_in_default_private_root() {
+        let base = std::env::temp_dir().join(format!(
+            "sayit-cred-dir-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let cli_root = base.join("cli-isolated");
+        let default_root = base.join("default-private");
+        let migrated_root = base.join("SayItData");
+        std::fs::create_dir_all(default_root.join("credentials")).unwrap();
+        std::fs::create_dir_all(migrated_root.join("credentials")).unwrap();
+
+        // 1. 显式 --data-dir / SAYIT_DATA_DIR 始终优先隔离
+        assert_eq!(
+            resolve_credential_directory(
+                Some(cli_root.clone()),
+                Some(default_root.clone()),
+                Some(migrated_root.clone()),
+            ),
+            Some(cli_root.join("credentials"))
+        );
+
+        // 2. 两处尚无凭据库时默认落位到默认私有目录，绝不落到外置 SayItData
+        assert_eq!(
+            resolve_credential_directory(
+                None,
+                Some(default_root.clone()),
+                Some(migrated_root.clone()),
+            ),
+            Some(default_root.join("credentials"))
+        );
+
+        // 3. 仅当默认目录无 vault 且迁移目录已有 vault.json / vault.json.bak 时兼容回退
+        std::fs::write(migrated_root.join("credentials").join("vault.json.bak"), b"{}").unwrap();
+        assert_eq!(
+            resolve_credential_directory(
+                None,
+                Some(default_root.clone()),
+                Some(migrated_root.clone()),
+            ),
+            Some(migrated_root.join("credentials"))
+        );
+
+        // 4. 默认目录存在 vault.json.bak 或 vault.json 时始终优先默认私有目录
+        std::fs::write(default_root.join("credentials").join("vault.json.bak"), b"{}").unwrap();
+        assert_eq!(
+            resolve_credential_directory(
+                None,
+                Some(default_root.clone()),
+                Some(migrated_root.clone()),
+            ),
+            Some(default_root.join("credentials"))
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn apply_discovered_saved_keys_initial_preserves_polish_translate_and_context() {
+        let model_id = crate::provider::recommended_llm_models("bailian")[0]
+            .id
+            .clone();
+        let default_id = format!("provider:bailian:{model_id}");
+        let mut p = Preferences::default();
+        p.selection
+            .routes
+            .insert(DEFAULT_MODEL.into(), default_id.clone());
+        p.selection
+            .routes
+            .insert(DICTATION_POLISH.into(), FOLLOW.into());
+        p.selection.caption_route = Some(FOLLOW.into());
+        p.polish = true;
+        p.style.translate = true;
+        p.read_context = context::Permission::WindowLocal;
+        let plugin_svc = Service {
+            id: "plugin:demo.ext:digest1:m1".into(),
+            endpoint: "plugin:demo.ext:digest1".into(),
+            model: "m1".into(),
+            provider_id: Some("plugin:demo.ext".into()),
+            ..Default::default()
+        };
+        p.services.push(plugin_svc.clone());
+        assert!(p.pending_default().is_some());
+
+        let discovered = BTreeSet::from(["bailian".to_owned()]);
+        assert!(apply_discovered_saved_keys_initial(&mut p, &discovered));
+        assert_eq!(
+            p.default_service().map(|s| s.id.as_str()),
+            Some(default_id.as_str())
+        );
+        assert!(p.polish);
+        assert!(p.style.translate);
+        assert_eq!(p.read_context, context::Permission::WindowLocal);
+        assert!(p.services.iter().any(|s| s.id == plugin_svc.id));
+    }
+
+    #[test]
+    fn sync_provider_services_preserves_custom_proxy_endpoints_for_official_adapters() {
+        let mut p = Preferences::default();
+        p.custom_providers.push(application::CustomProvider {
+            id: "llm-deepseek-proxy1".into(),
+            kind: "llm:deepseek".into(),
+            display_name: "DeepSeek 代理".into(),
+            endpoint: "https://ds-proxy.example.org/v1".into(),
+            keep_loaded: false,
+            command: String::new(),
+            args: Vec::new(),
+            acp: None,
+        });
+        p.custom_providers.push(application::CustomProvider {
+            id: "llm-openai-proxy1".into(),
+            kind: "llm:openai".into(),
+            display_name: "OpenAI 代理".into(),
+            endpoint: "https://oai-proxy.example.org/v1".into(),
+            keep_loaded: false,
+            command: String::new(),
+            args: Vec::new(),
+            acp: None,
+        });
+        p.custom_providers.push(application::CustomProvider {
+            id: "llm-openai-official1".into(),
+            kind: "llm:openai".into(),
+            display_name: "OpenAI 官方".into(),
+            endpoint: String::new(),
+            keep_loaded: false,
+            command: String::new(),
+            args: Vec::new(),
+            acp: None,
+        });
+        p.asr_keys.insert("llm-deepseek-proxy1".into());
+        p.asr_keys.insert("llm-openai-proxy1".into());
+        p.asr_keys.insert("llm-openai-official1".into());
+        p.provider_models
+            .insert("llm-openai-proxy1".into(), vec!["gpt-5.4".into()]);
+        p.provider_models
+            .insert("llm-openai-official1".into(), vec!["gpt-5.4".into()]);
+
+        p.sync_provider_services();
+
+        let ds_services: Vec<&Service> = p
+            .services
+            .iter()
+            .filter(|s| s.provider_id.as_deref() == Some("llm-deepseek-proxy1"))
+            .collect();
+        assert!(!ds_services.is_empty());
+        assert!(ds_services
+            .iter()
+            .all(|s| s.endpoint == "https://ds-proxy.example.org/v1/chat/completions"));
+
+        let oai_proxy_services: Vec<&Service> = p
+            .services
+            .iter()
+            .filter(|s| s.provider_id.as_deref() == Some("llm-openai-proxy1"))
+            .collect();
+        assert!(!oai_proxy_services.is_empty());
+        assert!(oai_proxy_services
+            .iter()
+            .all(|s| s.endpoint == "https://oai-proxy.example.org/v1/chat/completions"));
+
+        let oai_official_services: Vec<&Service> = p
+            .services
+            .iter()
+            .filter(|s| s.provider_id.as_deref() == Some("llm-openai-official1"))
+            .collect();
+        assert!(!oai_official_services.is_empty());
+        assert!(oai_official_services
+            .iter()
+            .all(|s| Some(s.endpoint.as_str()) == official_llm_endpoint("openai")));
     }
 }

@@ -1029,7 +1029,7 @@ pub(crate) fn customization_sync_with_config(
             .ok_or_else(|| "请先在模型设置中配置该供应商的 API Key".to_owned())?
     };
     let req = host::CustomizationRequest {
-        product_id: NSH_PRODUCT_ID.into(),
+        product_id: crate::identity::PRODUCT_ID.into(),
         provider: provider.to_owned(),
         key: host::SecretString::new(key),
         extension: None,
@@ -1110,7 +1110,7 @@ pub(crate) fn customization_sync_plugin(
         }
     }
     let req = host::CustomizationRequest {
-        product_id: NSH_PRODUCT_ID.into(),
+        product_id: crate::identity::PRODUCT_ID.into(),
         provider: ext.provider.clone(),
         key: host::SecretString::new(key),
         extension: Some((ext.id.clone(), ext.digest.clone())),
@@ -1757,20 +1757,23 @@ pub(crate) fn recognize_plugin_ocr(
         .collect())
 }
 
-pub(crate) const NSH_PRODUCT_ID: &str = wire::NSH_PRODUCT_ID;
-
 pub(crate) fn updater_check(
     current_version: String,
     channel: Option<String>,
     updates_dir: PathBuf,
 ) -> Result<wire::UpdaterReply, String> {
     ensure_host_ready();
-    if !crate::settings_ext::NSH_UPDATER_INSTALL_SUPPORTED {
+    let policy = host::UpdatePolicy::for_product(crate::identity::PRODUCT_ID)?;
+    if !policy.install_supported() {
         return Ok(wire::UpdaterReply::Disabled {
             reason: crate::settings_ext::NSH_UPDATER_DISABLED_REASON.into(),
         });
     }
-    let policy = host::UpdatePolicy::for_nsh_worker(NSH_PRODUCT_ID)?;
+    let effective_channel = if crate::identity::IS_BETA {
+        crate::identity::UPDATER_DEFAULT_CHANNEL.to_owned()
+    } else {
+        host::effective_update_channel(&current_version, channel.as_deref()).to_owned()
+    };
     match host::updater_check(&policy, &current_version, channel.as_deref(), &updates_dir)? {
         host::UpdateCheckOutcome::Disabled { reason } => Ok(wire::UpdaterReply::Disabled { reason }),
         host::UpdateCheckOutcome::UpToDate { source } => Ok(wire::UpdaterReply::UpToDate { source }),
@@ -1782,7 +1785,7 @@ pub(crate) fn updater_check(
             source,
             available: wire::WireAvailableUpdate {
                 product_id: policy.product_id().to_owned(),
-                channel: host::NSH_UPDATER_CHANNEL.to_owned(),
+                channel: effective_channel,
                 version: available.version,
                 tag: available.tag,
                 pub_date: available.pub_date,
@@ -1806,8 +1809,8 @@ pub(crate) fn updater_download(
     on_progress: impl FnMut(u64, u64),
 ) -> Result<PathBuf, String> {
     ensure_host_ready();
-    crate::settings_ext::validate_nsh_update_download(&available)?;
-    let policy = host::UpdatePolicy::for_nsh_worker(NSH_PRODUCT_ID)?;
+    crate::settings_ext::validate_update_download(&available)?;
+    let policy = host::UpdatePolicy::for_product(crate::identity::PRODUCT_ID)?;
     let host_avail = host::AvailableUpdate {
         version: available.version,
         tag: available.tag,
@@ -1832,14 +1835,14 @@ pub(crate) fn updater_install(
     sha256: String,
 ) -> Result<(), String> {
     ensure_host_ready();
-    crate::settings_ext::validate_nsh_update_install(
-        NSH_PRODUCT_ID,
+    crate::settings_ext::validate_update_install(
+        crate::identity::PRODUCT_ID,
         &updates_dir,
         &filename,
         size_bytes,
         &sha256,
     )?;
-    let policy = host::UpdatePolicy::for_nsh_worker(NSH_PRODUCT_ID)?;
+    let policy = host::UpdatePolicy::for_product(crate::identity::PRODUCT_ID)?;
     host::updater_install(&policy, &updates_dir, &filename, size_bytes, &sha256)
 }
 
@@ -2071,7 +2074,7 @@ impl BrowserLoginHandle {
 
 fn request_to_speech(req: Request) -> host::SpeechRequest {
     host::SpeechRequest {
-        product_id: NSH_PRODUCT_ID.into(),
+        product_id: crate::identity::PRODUCT_ID.into(),
         interpret: req.interpret.map(|i| host::InterpretOptions {
             target: i.target,
             voice: i.voice,
@@ -3800,14 +3803,51 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
 
-        // 更新器与 ACP 请求均直接在进程内执行，无需任何 sayit-sdk 子进程。
-        let check = updater_check(
-            "0.1.0-nsh-beta".into(),
-            Some("nsh-beta".into()),
-            dir.clone(),
+        // 更新器与 ACP 请求均直接在进程内执行，无需任何 sayit-sdk 子进程，且不发真实网络请求。
+        let beta_policy = host::UpdatePolicy::for_product(host::PRODUCT_ID_NSH_BETA).unwrap();
+        assert!(!beta_policy.install_supported());
+        let beta_check = host::updater_check(
+            &beta_policy,
+            "2.2.12-nsh-beta",
+            Some(host::NSH_UPDATER_CHANNEL),
+            &dir,
         )
         .unwrap();
-        assert!(matches!(check, wire::UpdaterReply::Disabled { .. }));
+        assert!(matches!(
+            beta_check,
+            host::UpdateCheckOutcome::Disabled { .. }
+        ));
+
+        let prod_policy = host::UpdatePolicy::for_product(host::PRODUCT_ID_PRODUCTION).unwrap();
+        assert!(prod_policy.install_supported());
+        assert_eq!(prod_policy.product_id(), host::PRODUCT_ID_PRODUCTION);
+        assert!(
+            host::updater_check(
+                &prod_policy,
+                "2.2.12",
+                Some("stable"),
+                std::path::Path::new("relative-updates"),
+            )
+            .is_err()
+        );
+        if crate::identity::IS_BETA {
+            let check = updater_check(
+                crate::identity::DISPLAY_VERSION.into(),
+                Some(crate::identity::UPDATER_DEFAULT_CHANNEL.into()),
+                dir.clone(),
+            )
+            .unwrap();
+            assert!(matches!(check, wire::UpdaterReply::Disabled { .. }));
+        } else {
+            assert!(
+                updater_check(
+                    crate::identity::DISPLAY_VERSION.into(),
+                    Some("stable".into()),
+                    PathBuf::from("relative-updates"),
+                )
+                .is_err()
+            );
+        }
         assert!(acp_request(wire::AcpRequest::Daemon).is_err());
 
         // 取消标记可立即在进程内短路大模型调用，且不依赖外部 worker。

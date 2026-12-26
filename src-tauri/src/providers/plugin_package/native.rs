@@ -201,6 +201,58 @@ fn validate_custom_beta_root(candidate: &Path) -> Option<PathBuf> {
 
 static CUSTOM_HOME: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
 
+fn is_beta_isolated_root(root: &Path) -> bool {
+    root.join(".sayit-nsh-beta-root.json").is_file()
+        || root.components().any(|comp| {
+            matches!(comp, std::path::Component::Normal(seg) if {
+                let text = seg.to_string_lossy();
+                text.eq_ignore_ascii_case("com.henjicc.sayit.nshbeta")
+                    || text.eq_ignore_ascii_case("SayItBetaData")
+            })
+        })
+}
+
+fn dir_has_installed_plugins(plugins_dir: &Path) -> bool {
+    if plugins_dir.join("registry.json").is_file() {
+        return true;
+    }
+    let Ok(entries) = fs::read_dir(plugins_dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let Ok(ft) = entry.file_type() else {
+            return false;
+        };
+        if ft.is_symlink() || !ft.is_dir() {
+            return false;
+        }
+        entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| !n.starts_with('.'))
+            && entry.path().join("manifest.json").is_file()
+    })
+}
+
+/// 正式版统一采用 `<data_root>` 单根布局（`<data_root>/plugins`、`trusted-plugin-keys.json`、`plugin-webviews`）：
+/// 当宿主传入 `<data_root>/connectors` 且 `<data_root>` 非测试版隔离目录、`connectors/plugins` 尚无已装插件时，
+/// 始终直接解析到 `<data_root>`，确保全新安装与正式版升级布局一致且卸载全部插件后不会发生目录翻转。
+fn resolve_home_layout(candidate: &Path) -> PathBuf {
+    let is_connectors_dir = candidate
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("connectors"));
+    if is_connectors_dir {
+        if let Some(data_root) = candidate.parent() {
+            if !is_beta_isolated_root(data_root)
+                && !dir_has_installed_plugins(&candidate.join("plugins"))
+            {
+                return data_root.to_path_buf();
+            }
+        }
+    }
+    candidate.to_path_buf()
+}
+
 /// 允许独立 SDK 宿主显式注入隔离的连接器根目录（如 `<nsh_data_root>/connectors`），
 /// 传 `None` 恢复按 NSH 测试版默认路径解析。
 pub fn set_custom_home(path: Option<PathBuf>) {
@@ -212,7 +264,7 @@ pub fn set_custom_home(path: Option<PathBuf>) {
 pub fn home() -> Result<PathBuf, String> {
     if let Ok(guard) = CUSTOM_HOME.read() {
         if let Some(custom) = guard.as_ref() {
-            return Ok(custom.clone());
+            return Ok(resolve_home_layout(custom));
         }
     }
     // 与 NSH 桌面端的 support_dir 及迁移后的自定义数据根目录保持一致，绝不触碰正式版目录。
@@ -603,10 +655,20 @@ fn execute(
             if enabled {
                 clear_disabled(root, &id)?;
             } else {
+                match fs::symlink_metadata(&flag) {
+                    Ok(meta) => {
+                        if is_link_or_junction(&meta) || meta.is_dir() {
+                            return Err(format!("拒绝写入非法停用标记：{}", flag.display()));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.to_string()),
+                }
                 fs::OpenOptions::new()
                     .write(true)
-                    .create_new(true)
-                    .open(flag)
+                    .create(true)
+                    .truncate(true)
+                    .open(&flag)
                     .map_err(|e| e.to_string())?;
             }
         }
@@ -691,6 +753,7 @@ fn execute(
     let installed = snapshot
         .plugins
         .into_iter()
+        .filter(|p| p.runtime_kind == "javascript")
         .map(|p| {
             Ok(Connector {
                 extension: extension(&registry, &p.id)?,
@@ -923,11 +986,30 @@ fn known_model_pack_slug(id: &str) -> &str {
     }
 }
 
+fn native_data_root(connectors_root: &Path) -> &Path {
+    let is_nested_dir = connectors_root
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("connectors") || n.eq_ignore_ascii_case("plugins"));
+    if is_nested_dir {
+        connectors_root.parent().unwrap_or(connectors_root)
+    } else {
+        connectors_root
+    }
+}
+
 fn native_model_packs_root(connectors_root: &Path) -> PathBuf {
-    connectors_root
-        .parent()
-        .unwrap_or(connectors_root)
-        .join("model-packs")
+    native_data_root(connectors_root).join("model-packs")
+}
+
+fn formal_model_weight_dirs(data_root: &Path, manifest_id: &str, slug: &str) -> Vec<PathBuf> {
+    let mut dirs = vec![data_root.join("models").join(manifest_id)];
+    if slug != manifest_id {
+        let by_slug = data_root.join("models").join(slug);
+        if !dirs.contains(&by_slug) {
+            dirs.push(by_slug);
+        }
+    }
+    dirs
 }
 
 fn install_native_model_pack(
@@ -957,12 +1039,14 @@ fn install_native_model_pack(
         }
         trusted.insert(signature.key_id.clone(), signature.public_key.clone());
     }
+    let data_root = native_data_root(connectors_root);
     let models_root = native_model_packs_root(connectors_root);
     fs::create_dir_all(&models_root).map_err(|e| e.to_string())?;
     plugin::validate_version(&manifest.version)?;
     let slug = known_model_pack_slug(&manifest.id);
     plugin::validate_id("模型包", slug)?;
     let target = models_root.join(format!("{slug}-{}", manifest.version));
+    let formal_dirs = formal_model_weight_dirs(data_root, &manifest.id, slug);
     let stage = models_root.join(format!(".install-{}-{}", slug, Uuid::new_v4()));
     fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
     let mut missing_download = false;
@@ -981,10 +1065,17 @@ fn install_native_model_pack(
                     let _ = fs::remove_file(&embedded);
                 }
             } else {
-                let existing = target.join(&relative);
-                if existing.is_file() && model_download::verify_model_file(&existing, file).is_ok()
-                {
-                    fs::copy(&existing, &destination).map_err(|e| e.to_string())?;
+                let reusable = std::iter::once(&target)
+                    .chain(formal_dirs.iter())
+                    .map(|dir| dir.join(&relative))
+                    .find(|candidate| {
+                        candidate.is_file()
+                            && model_download::verify_model_file(candidate, file).is_ok()
+                    });
+                if let Some(existing) = reusable {
+                    if fs::hard_link(&existing, &destination).is_err() {
+                        fs::copy(&existing, &destination).map_err(|e| e.to_string())?;
+                    }
                 } else if file.download.is_some() {
                     missing_download = true;
                 } else {
@@ -1080,6 +1171,15 @@ fn install_native_model_pack(
     if let Some(old_dir) = old_version_dir {
         if old_dir != target && old_dir.is_dir() {
             let _ = fs::remove_dir_all(old_dir);
+        }
+    }
+    if !is_beta_isolated_root(data_root) {
+        for old_formal in &formal_dirs {
+            if let Ok(meta) = fs::symlink_metadata(old_formal) {
+                if !is_link_or_junction(&meta) && meta.is_dir() && *old_formal != target {
+                    let _ = fs::remove_dir_all(old_formal);
+                }
+            }
         }
     }
     Ok(missing_download)
@@ -1195,8 +1295,27 @@ fn prepare_from_path(
                     let slug = known_model_pack_slug(&manifest.id);
                     let existing_model_dir =
                         native_model_packs_root(root).join(format!("{slug}-{}", manifest.version));
+                    let formal_dirs =
+                        formal_model_weight_dirs(native_data_root(root), &manifest.id, slug);
+                    let mut effective_entries = extracted.file_entries.clone();
+                    for file in &pack.files {
+                        let Ok(relative) = safe_model_file_path(&file.path) else {
+                            continue;
+                        };
+                        let key = relative.to_string_lossy().replace('\\', "/");
+                        if effective_entries.contains(&key) {
+                            continue;
+                        }
+                        if formal_dirs.iter().any(|dir| {
+                            let candidate = dir.join(&relative);
+                            candidate.is_file()
+                                && model_download::verify_model_file(&candidate, file).is_ok()
+                        }) {
+                            effective_entries.insert(key);
+                        }
+                    }
                     let missing_weight_bytes = missing_model_pack_weight_bytes(
-                        &extracted.file_entries,
+                        &effective_entries,
                         &manifest,
                         Some(&existing_model_dir),
                     );
@@ -1535,7 +1654,10 @@ mod tests {
                     {
                         "path": "model.onnx",
                         "sha256": weight_hash,
-                        "sizeBytes": weight_bytes.len() as u64
+                        "sizeBytes": weight_bytes.len() as u64,
+                        "download": {
+                            "url": "https://modelscope.cn/models/example/resolve/master/model.onnx"
+                        }
                     }
                 ],
                 "params": {
@@ -1640,5 +1762,348 @@ mod tests {
             creds.get(&foreign_secret).unwrap_err(),
             "凭据范围不匹配"
         );
+    }
+
+    #[test]
+    fn resolve_home_layout_adopts_formal_plugins_root_and_preserves_beta_isolation() {
+        let base = std::env::temp_dir().join(format!("nsh-formal-home-{}", Uuid::new_v4()));
+
+        // 1. 正式版目录含 plugins/registry.json 或已装插件 manifest 时，原地解析至 `<data_root>`
+        let formal_root = base.join("com.henjicc.sayit");
+        let formal_connectors = formal_root.join("connectors");
+        let formal_plugins = formal_root.join("plugins");
+        fs::create_dir_all(&formal_plugins).unwrap();
+        fs::write(formal_plugins.join("registry.json"), b"{}").unwrap();
+        assert_eq!(resolve_home_layout(&formal_connectors), formal_root);
+        assert_eq!(
+            native_model_packs_root(&formal_root),
+            formal_root.join("model-packs")
+        );
+
+        // 正式版目录中同时包含 JS 插件与 model-pack 清单时，仅将 JS 插件暴露到连接器列表
+        let js_id = "formal-demo-speech";
+        plugin::tests::write_plugin_fixture(&formal_plugins.join(js_id), js_id, "1.0.0");
+        let pack_id = "official.demo-model-pack";
+        let pack_plugin_dir = formal_plugins.join(pack_id);
+        let pack_model_dir = formal_root.join("models").join(pack_id);
+        fs::create_dir_all(&pack_plugin_dir).unwrap();
+        fs::create_dir_all(&pack_model_dir).unwrap();
+        let weight_bytes = b"formal-model-bytes";
+        let weight_hash = {
+            let mut hasher = Sha256::new();
+            hasher.update(weight_bytes);
+            format!("{:x}", hasher.finalize())
+        };
+        fs::write(pack_model_dir.join("model.onnx"), weight_bytes).unwrap();
+        fs::write(
+            pack_plugin_dir.join("manifest.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "apiVersion": 5,
+                "id": pack_id,
+                "name": "Demo Model Pack",
+                "version": "1.0.0",
+                "provider": {
+                    "id": "local-demo-punct",
+                    "displayName": "Demo Punct",
+                    "capabilities": ["punctuation"],
+                    "config": {},
+                    "configFields": []
+                },
+                "source": { "namespace": pack_id },
+                "capabilities": [],
+                "models": [],
+                "runtime": { "kind": "model-pack" },
+                "modelPack": {
+                    "engine": "sherpa-onnx-punctuation",
+                    "files": [{
+                        "path": "model.onnx",
+                        "sha256": weight_hash,
+                        "sizeBytes": weight_bytes.len() as u64
+                    }],
+                    "params": { "model": "model.onnx" }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let PackageResult::Installed(list, errors) =
+            execute(&formal_root, Packages::Scan, None).unwrap()
+        else {
+            panic!("expected Installed scan result");
+        };
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, js_id);
+
+        // 若 connectors/plugins 已存在插件，则保持 connectors 子目录不迁移孤立已有插件
+        fs::create_dir_all(formal_connectors.join("plugins")).unwrap();
+        fs::write(formal_connectors.join("plugins").join("registry.json"), b"{}").unwrap();
+        assert_eq!(resolve_home_layout(&formal_connectors), formal_connectors);
+
+        // 2. Beta 隔离目录（com.henjicc.sayit.nshbeta 或含归属标记）绝不逃逸到父目录
+        let beta_root = base.join("com.henjicc.sayit.nshbeta");
+        let beta_connectors = beta_root.join("connectors");
+        fs::create_dir_all(beta_root.join("plugins")).unwrap();
+        fs::write(beta_root.join("plugins").join("registry.json"), b"{}").unwrap();
+        assert_eq!(resolve_home_layout(&beta_connectors), beta_connectors);
+        assert_eq!(
+            native_model_packs_root(&beta_connectors),
+            beta_root.join("model-packs")
+        );
+
+        let marked_beta = base.join("custom-beta");
+        let marked_connectors = marked_beta.join("connectors");
+        fs::create_dir_all(marked_beta.join("plugins")).unwrap();
+        fs::write(marked_beta.join("plugins").join("registry.json"), b"{}").unwrap();
+        fs::write(
+            marked_beta.join(".sayit-nsh-beta-root.json"),
+            br#"{"productId":"com.henjicc.sayit.nshbeta","schemaVersion":1}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_home_layout(&marked_connectors), marked_connectors);
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn repeated_disable_is_idempotent_and_rejects_non_regular_flag() {
+        let root = std::env::temp_dir().join(format!("nsh-disable-idemp-{}", Uuid::new_v4()));
+        let id = "example-idemp";
+        let version = "1.0.0";
+        plugin::tests::write_plugin_fixture(&root.join("plugins").join(id), id, version);
+
+        // 连续两次停用同一插件必须幂等成功，不能报 AlreadyExists
+        for _ in 0..2 {
+            let PackageResult::Installed(list, errors) = execute(
+                &root,
+                Packages::Enable {
+                    id: id.into(),
+                    version: version.into(),
+                    enabled: false,
+                },
+                None,
+            )
+            .unwrap() else {
+                panic!("expected Installed result");
+            };
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(list.len(), 1);
+            assert!(!list[0].enabled);
+        }
+
+        // 重新启用两次同样幂等
+        for _ in 0..2 {
+            let PackageResult::Installed(list, _) = execute(
+                &root,
+                Packages::Enable {
+                    id: id.into(),
+                    version: version.into(),
+                    enabled: true,
+                },
+                None,
+            )
+            .unwrap() else {
+                panic!("expected Installed result");
+            };
+            assert!(list[0].enabled);
+        }
+
+        // 若 disabled-<id> 为目录或符号链接/重解析点，拒绝写入
+        let flag = root.join(format!("disabled-{id}"));
+        fs::create_dir(&flag).unwrap();
+        assert!(execute(
+            &root,
+            Packages::Enable {
+                id: id.into(),
+                version: version.into(),
+                enabled: false,
+            },
+            None,
+        )
+        .is_err());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn production_single_root_layout_never_flips_on_fresh_install_or_full_uninstall() {
+        let base = std::env::temp_dir().join(format!("nsh-single-root-{}", Uuid::new_v4()));
+        let prod_root = base.join("com.henjicc.sayit");
+        let prod_connectors = prod_root.join("connectors");
+        fs::create_dir_all(&prod_root).unwrap();
+
+        // 1. 全新空正式版目录（无 plugins/、无 registry.json、无 say-it-state.json）也始终解析到 `<data_root>`
+        assert_eq!(resolve_home_layout(&prod_connectors), prod_root);
+
+        // 2. 安装唯一插件后再卸载，清空全部插件后 resolve_home_layout 仍稳定指向 `<data_root>` 不翻转
+        let id = "solo-plugin";
+        let version = "1.0.0";
+        let resolved_before = resolve_home_layout(&prod_connectors);
+        assert_eq!(resolved_before, prod_root);
+        plugin::tests::write_plugin_fixture(&resolved_before.join("plugins").join(id), id, version);
+        let PackageResult::Installed(list, errors) = execute(
+            &resolved_before,
+            Packages::Remove {
+                id: id.into(),
+                version: version.into(),
+            },
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Installed result");
+        };
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(list.is_empty());
+        assert_eq!(resolve_home_layout(&prod_connectors), prod_root);
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn model_pack_reuses_formal_models_weights_and_cleans_up_in_non_beta_only() {
+        let base = std::env::temp_dir().join(format!("nsh-formal-reuse-{}", Uuid::new_v4()));
+        let weight_bytes = b"shared-formal-model-weight-payload";
+        let weight_hash = {
+            let mut hasher = Sha256::new();
+            hasher.update(weight_bytes);
+            format!("{:x}", hasher.finalize())
+        };
+        let pack_id = "community.reuse-offline-punct";
+        let manifest_json = serde_json::json!({
+            "apiVersion": 5,
+            "id": pack_id,
+            "name": "Reuse Punct",
+            "version": "2.0.0",
+            "provider": {
+                "id": "local-reuse-punct",
+                "displayName": "Reuse Punct",
+                "capabilities": ["punctuation"],
+                "config": {},
+                "configFields": []
+            },
+            "source": { "namespace": pack_id },
+            "capabilities": [],
+            "models": [],
+            "runtime": { "kind": "model-pack" },
+            "modelPack": {
+                "engine": "sherpa-onnx-punctuation",
+                "files": [
+                    {
+                        "path": "model.onnx",
+                        "sha256": weight_hash,
+                        "sizeBytes": weight_bytes.len() as u64,
+                        "download": {
+                            "url": "https://modelscope.cn/models/example/resolve/master/model.onnx"
+                        }
+                    }
+                ],
+                "params": {
+                    "model": "model.onnx"
+                }
+            }
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest_json).unwrap();
+        let archive = base.join("manifest-only.sayit");
+        fs::create_dir_all(&base).unwrap();
+        let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        zip.start_file(
+            PACKAGE_DECLARATION_FILE,
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(br#"{"formatVersion":1,"kind":"model-pack","entry":"manifest.json"}"#)
+            .unwrap();
+        zip.start_file("manifest.json", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&manifest_bytes).unwrap();
+        drop(zip.finish().unwrap());
+
+        // 1. 非测试版：预先存在已校验 `<data_root>/models/<id>/model.onnx` 时，预览缺口为 0，安装复用并清理旧正式目录
+        let prod_root = base.join("com.henjicc.sayit");
+        let prod_formal_dir = prod_root.join("models").join(pack_id);
+        fs::create_dir_all(&prod_formal_dir).unwrap();
+        fs::write(prod_formal_dir.join("model.onnx"), weight_bytes).unwrap();
+
+        let PackageResult::ModelPack {
+            digest,
+            trust,
+            has_embedded_weights,
+            missing_weight_bytes,
+            ..
+        } = execute(&prod_root, Packages::Inspect(archive.clone()), None).unwrap()
+        else {
+            panic!("expected ModelPack preview");
+        };
+        assert!(!has_embedded_weights);
+        assert_eq!(missing_weight_bytes, 0);
+
+        let PackageResult::ModelInstalled {
+            missing_download, ..
+        } = execute(
+            &prod_root,
+            Packages::Install {
+                file: archive.clone(),
+                digest,
+                trust,
+                expected_id: Some(pack_id.into()),
+            },
+            None,
+        )
+        .unwrap()
+        else {
+            panic!("expected ModelInstalled");
+        };
+        assert!(!missing_download);
+        assert_eq!(
+            fs::read(
+                prod_root
+                    .join("model-packs")
+                    .join(format!("{pack_id}-2.0.0"))
+                    .join("model.onnx")
+            )
+            .unwrap(),
+            weight_bytes
+        );
+        assert!(!prod_formal_dir.exists());
+
+        // 2. 测试版隔离目录：不清理 `<beta_root>/models/<id>`
+        let beta_root = base.join("com.henjicc.sayit.nshbeta");
+        let beta_connectors = beta_root.join("connectors");
+        let beta_formal_dir = beta_root.join("models").join(pack_id);
+        fs::create_dir_all(&beta_formal_dir).unwrap();
+        fs::write(beta_formal_dir.join("model.onnx"), weight_bytes).unwrap();
+
+        let PackageResult::ModelPack {
+            digest: beta_digest,
+            trust: beta_trust,
+            missing_weight_bytes: beta_missing,
+            ..
+        } = execute(&beta_connectors, Packages::Inspect(archive.clone()), None).unwrap()
+        else {
+            panic!("expected ModelPack preview");
+        };
+        assert_eq!(beta_missing, 0);
+        let PackageResult::ModelInstalled {
+            missing_download: beta_missing_dl,
+            ..
+        } = execute(
+            &beta_connectors,
+            Packages::Install {
+                file: archive,
+                digest: beta_digest,
+                trust: beta_trust,
+                expected_id: Some(pack_id.into()),
+            },
+            None,
+        )
+        .unwrap()
+        else {
+            panic!("expected ModelInstalled");
+        };
+        assert!(!beta_missing_dl);
+        assert!(beta_formal_dir.is_dir());
+
+        fs::remove_dir_all(base).unwrap();
     }
 }

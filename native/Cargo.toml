@@ -1,8 +1,12 @@
 [package]
 name = "sayit-nsh"
-version = "0.1.0"
+version = "2.2.12"
 edition = "2024"
 publish = false
+
+[features]
+default = []
+beta-isolated = []
 
 [dependencies]
 nsh-core = { version = "=0.9.0", features = ["svg"] }

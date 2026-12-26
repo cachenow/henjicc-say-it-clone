@@ -824,11 +824,14 @@ impl Manager {
                 }
             }
         });
-        if !s.preview && !session_entries.is_empty() {
+        if !s.preview {
             let dir = crate::services::directory();
             for account in session_entries.values() {
                 let _ = crate::services::delete_credential_only(dir.clone(), account);
             }
+            // 同步清理正式版无 digest 的历史插件登录会话键，防止卸载后仍残留旧会话。
+            let legacy_session = format!("credential:v1:plugin-session:{plugin_id}:browserSession");
+            let _ = crate::services::delete_credential_only(dir, &legacy_session);
         }
         s.update_models(|p| {
             for cred_id in session_entries.keys() {
@@ -958,7 +961,9 @@ impl Manager {
         }
         if crate::settings_ext::effective_data_dir()
             .or_else(nsh_core::element::data_dir)
-            .is_some_and(|root| root.join("connectors/plugins").is_dir())
+            .is_some_and(|root| {
+                root.join("connectors/plugins").is_dir() || root.join("plugins").is_dir()
+            })
         {
             self.dispatch(Packages::Scan);
         }
@@ -1119,24 +1124,91 @@ impl Manager {
                     .filter(|p| p.enabled && p.trust != "signed-untrusted")
                     .filter_map(|p| p.extension.clone())
                     .collect();
-                if s.prefs.with_untracked(|p| p.extensions != extensions) {
-                    s.update_models(|p| {
-                        let vanished: Vec<(String, String)> = p
-                            .extensions
-                            .iter()
-                            .filter(|old| {
-                                !extensions
+                let discovered_keys = if !s.preview
+                    && let Some(dir) = crate::services::directory()
+                {
+                    let mut probe_prefs = s.prefs.get_untracked();
+                    probe_prefs.extensions = extensions.clone();
+                    nsh_core::element::blocking(move || {
+                        crate::services::scan_saved_keys_in_vault(&dir, &probe_prefs)
+                    })
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default()
+                } else {
+                    std::collections::BTreeSet::new()
+                };
+                let (extensions_changed, has_new_keys, has_stale_plugin_services) =
+                    s.prefs.with_untracked(|p| {
+                        (
+                            p.extensions != extensions,
+                            discovered_keys.iter().any(|k| !p.asr_keys.contains(k)),
+                            extensions.is_empty()
+                                && p.services
                                     .iter()
-                                    .any(|cur| cur.id == old.id && cur.digest == old.digest)
-                            })
-                            .map(|old| (old.id.clone(), old.digest.clone()))
-                            .collect();
-                        for (old_id, old_digest) in vanished {
-                            p.revoke_plugin_instance_approvals(&old_id, Some(&old_digest));
-                        }
-                        p.extensions = extensions;
-                        p.sync_provider_services();
+                                    .any(|svc| svc.endpoint.starts_with("plugin:")),
+                        )
                     });
+                if extensions_changed || has_new_keys || has_stale_plugin_services {
+                    fn apply_installed_extensions(
+                        p: &mut crate::application::Preferences,
+                        extensions: Vec<cloud::wire::Extension>,
+                        extensions_changed: bool,
+                        discovered_keys: &std::collections::BTreeSet<String>,
+                        initial: bool,
+                    ) {
+                        if extensions_changed {
+                            let vanished: Vec<(String, String)> = p
+                                .extensions
+                                .iter()
+                                .filter(|old| {
+                                    !extensions
+                                        .iter()
+                                        .any(|cur| cur.id == old.id && cur.digest == old.digest)
+                                })
+                                .map(|old| (old.id.clone(), old.digest.clone()))
+                                .collect();
+                            for (old_id, old_digest) in vanished {
+                                p.revoke_plugin_instance_approvals(&old_id, Some(&old_digest));
+                            }
+                            p.extensions = extensions;
+                        }
+                        if initial {
+                            let applied = crate::services::apply_discovered_saved_keys_initial(
+                                p,
+                                discovered_keys,
+                            );
+                            if !applied || p.extensions.is_empty() {
+                                p.sync_provider_services_initial();
+                            }
+                        } else if !crate::services::apply_discovered_saved_keys(p, discovered_keys)
+                        {
+                            p.sync_provider_services();
+                        }
+                    }
+
+                    if is_scan_op {
+                        s.prefs.update(|p| {
+                            apply_installed_extensions(
+                                p,
+                                extensions,
+                                extensions_changed,
+                                &discovered_keys,
+                                true,
+                            );
+                        });
+                    } else {
+                        s.update_models(|p| {
+                            apply_installed_extensions(
+                                p,
+                                extensions,
+                                extensions_changed,
+                                &discovered_keys,
+                                false,
+                            );
+                        });
+                    }
                 }
                 let newly_installed_interpret = is_install_op
                     && list.iter().any(|p| {

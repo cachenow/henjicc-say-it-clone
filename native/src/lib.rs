@@ -1,6 +1,7 @@
 use nsh_core::prelude::*;
 
-pub const ID: &str = "com.henjicc.sayit.nshbeta";
+pub mod identity;
+pub const ID: &str = identity::PRODUCT_ID;
 pub mod application;
 #[cfg(any(windows, target_os = "macos"))]
 mod comparison;
@@ -336,7 +337,7 @@ fn studio_window(s: Studio) {
         .id("studio")
         .title(move || {
             let loc = i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
-            i18n::t_for(loc, "说吧！测试版").into_owned()
+            i18n::t_for(loc, identity::APP_TITLE).into_owned()
         })
         .default_size(studio_default_size())
         .restore_bounds(true)
@@ -371,7 +372,14 @@ fn studio_window(s: Studio) {
             workspace::workspace(s)
         });
     if desk::open_window(window).is_none() {
-        s.message.set("无法打开测试版主窗口".into())
+        s.message.set(
+            if identity::IS_BETA {
+                "无法打开测试版主窗口"
+            } else {
+                "无法打开主窗口"
+            }
+            .into(),
+        )
     }
 }
 
@@ -453,7 +461,9 @@ pub(crate) fn init_sdk_host() {
             is_migrating: Some(std::sync::Arc::new(
                 crate::settings_ext::is_data_root_op_active,
             )),
-            is_obs_port: Some(std::sync::Arc::new(|port| port == 57321 || port == 57322)),
+            is_obs_port: Some(std::sync::Arc::new(|port| {
+                port == identity::OBS_PORT || port == 57321 || port == 57322
+            })),
             is_model_yielded: None,
             clear_macos_webkit_hosts,
             macos_preferred_language,
@@ -755,7 +765,7 @@ fn desktop_app() -> AnyElement {
         desk::set_tray(
             desk::tray()
                 .icon(tray_icon_src())
-                .tooltip(i18n::t_for(loc, "说吧！测试版").into_owned())
+                .tooltip(i18n::t_for(loc, identity::APP_TITLE).into_owned())
                 .on_click(move |_| {
                     refresh_tray_mics();
                     studio_window(s);

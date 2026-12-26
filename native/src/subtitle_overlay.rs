@@ -24,7 +24,7 @@ static VISIBLE: AtomicBool = AtomicBool::new(false);
 pub(crate) struct SubtitleWindow;
 impl OverlaySpec for SubtitleWindow {
     const NAME: &'static str = "sayit-nsh-subtitle";
-    const TITLE: &'static str = "说吧！实时字幕 · 测试版";
+    const TITLE: &'static str = crate::identity::TITLE_SUBTITLE;
     const PLACEMENT: Placement = Placement::Screen;
     const CLICK_THROUGH: bool = false;
     type Command = Command;

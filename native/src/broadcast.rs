@@ -15,7 +15,7 @@ mod client;
 #[path = "../../src-tauri/src/obs_overlay/server.rs"]
 mod server;
 
-const PORT: u16 = 57322;
+pub(crate) const PORT: u16 = crate::identity::OBS_PORT;
 const TOKEN: &str = "obs:caption:token";
 fn format_error_chain(e: &(dyn std::error::Error + 'static)) -> String {
     std::iter::successors(Some(e), |v| v.source())
@@ -79,9 +79,25 @@ impl Settings {
     }
 }
 
+fn read_socket_password(
+    dir: Option<std::path::PathBuf>,
+    socket_key: &str,
+) -> Result<Option<String>, String> {
+    if let Some(dir_ref) = dir.as_deref() {
+        crate::services::migrate_legacy_obs_password_if_needed(dir_ref, socket_key)?;
+    }
+    services::credential(dir, socket_key)
+}
+
 fn token(s: Studio) -> Result<String, String> {
     if let Some(v) = services::credential(services::directory(), TOKEN)? {
-        Uuid::parse_str(&v).map_err(|_| "测试版字幕服务凭据无效。")?;
+        Uuid::parse_str(&v).map_err(|_| {
+            if crate::identity::IS_BETA {
+                "测试版字幕服务凭据无效。"
+            } else {
+                "本地字幕服务凭据无效。"
+            }
+        })?;
         return Ok(v);
     }
     let value = Uuid::new_v4().simple().to_string();
@@ -176,7 +192,7 @@ impl Output {
         }
         let key = s.prefs.with_untracked(|p| p.broadcast.account());
         self.saved
-            .set(services::credential(services::directory(), &key)?.is_some());
+            .set(read_socket_password(services::directory(), &key)?.is_some());
         self.token.set(token(s)?);
         Ok(())
     }
@@ -524,7 +540,7 @@ impl Request {
             password: match &self.password {
                 Some(v) => Some(v.clone()),
                 None if self.reuse_password => {
-                    services::credential(self.directory, &self.next.account())?
+                    read_socket_password(self.directory, &self.next.account())?
                 }
                 None => None,
             },
@@ -601,7 +617,7 @@ impl Request {
                     self.scene.trim(),
                     &mut settings,
                     &url,
-                    "说吧!同声传译音频 · 测试版",
+                    crate::identity::OBS_INTERPRET_AUDIO_SOURCE,
                 )
                 .await?;
                 *selected = Some(Source {
@@ -649,7 +665,12 @@ impl Request {
                         source_width,
                         source_height,
                     };
-                    client::install(&conn, &request, &mut settings, "说吧!实时字幕 · 测试版")
+                    client::install(
+                        &conn,
+                        &request,
+                        &mut settings,
+                        crate::identity::OBS_CAPTION_SOURCE,
+                    )
                         .await?;
 
                     self.next.source = Some(Source {
@@ -1040,7 +1061,14 @@ mod tests {
         assert!(!owns_url(&audio, &settings, false));
         assert!(!owns_url(&url, &settings, true));
         assert!(!owns_url(&url, &prefs.fields("sam".into()), false));
-        assert!(!owns_url(&url.replace("57322", "57321"), &settings, false));
+        let current_port = PORT.to_string();
+        let other_port = if PORT == 57321 { "57322" } else { "57321" };
+        assert!(url.contains(&format!("127.0.0.1:{current_port}")));
+        assert!(!owns_url(
+            &url.replace(&current_port, other_port),
+            &settings,
+            false
+        ));
         assert!(!owns_url(
             &url.replace("127.0.0.1", "example.org"),
             &settings,
@@ -1086,5 +1114,32 @@ mod tests {
         let clamped = style(&p);
         assert_eq!(clamped.motion_easing, "ease-in");
         assert_eq!(clamped.fade_easing, "ease-in");
+    }
+
+    #[test]
+    fn read_socket_password_promotes_formal_obs_password_once() {
+        let dir = std::env::temp_dir().join(format!("sayit-obs-cred-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        services::save_credential_only(
+            dir.clone(),
+            "credential:v1:provider:obs-websocket:password",
+            "formal-obs-secret",
+        )
+        .unwrap();
+
+        let mut cfg = Settings::default();
+        let initial_key = cfg.account();
+        assert_eq!(
+            read_socket_password(Some(dir.clone()), &initial_key).unwrap(),
+            Some("formal-obs-secret".into())
+        );
+        // 切换不同主机后，一次性提升已删除旧未绑定键，不会泄漏给新地址
+        endpoint(&mut cfg, "10.0.0.5", "4456").unwrap();
+        assert_eq!(
+            read_socket_password(Some(dir.clone()), &cfg.account()).unwrap(),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

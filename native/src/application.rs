@@ -1571,7 +1571,7 @@ impl Preferences {
         if self.bailian_vocab_workspace != self.bailian_workspace_id().unwrap_or_default() {
             return std::collections::BTreeMap::new();
         }
-        crate::engine::cloud::wire::filter_nsh_beta_vocab_ids(&self.bailian_vocab_ids)
+        crate::identity::filter_bailian_vocab_ids(&self.bailian_vocab_ids)
     }
     pub fn normalize_transcription(&mut self) {
         let mut seen = std::collections::HashSet::new();

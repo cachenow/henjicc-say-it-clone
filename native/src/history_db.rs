@@ -3,17 +3,26 @@
 //! 存放在 `effective_data_dir()/history.sqlite3`，移除 NSH Storage 5 MiB 与 100 条截断限制，
 //! 随数据目录迁移与重置一并同步，并在损坏时自动备份重建与呈现恢复横幅。
 
-use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::history::{LearnedRule, Record, UsageTotals};
+use crate::history::{
+    AssistantConversationMeta, AssistantConversationTurn, LearnedRule, Record, UsageTotals,
+};
 
 pub const HISTORY_DB_FILE: &str = "history.sqlite3";
 pub const HISTORY_DB_WAL_FILE: &str = "history.sqlite3-wal";
 pub const HISTORY_DB_SHM_FILE: &str = "history.sqlite3-shm";
 pub const RECOVERY_NOTICE_FILE: &str = "history-recovery.json";
+const PRE_UPGRADE_BACKUP_FILE: &str = "history.sqlite3.pre-native-upgrade.bak";
+const META_FORMAL_V2_MIGRATED: &str = "formal_v2_migrated";
 /// WAL 文件超过 4 MiB（与 `journal_size_limit` 一致）时在首次打开自动做一次 TRUNCATE checkpoint，
 /// 回收历史遗留膨胀 WAL，避免冷恢复扫描拖慢每次听写。
 const WAL_AUTO_TRUNCATE_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
@@ -73,23 +82,564 @@ fn is_corrupt(err: &rusqlite::Error) -> bool {
     )
 }
 
+#[derive(Debug)]
+enum OpenDbError {
+    Sqlite(rusqlite::Error),
+    Other(String),
+}
+
+impl OpenDbError {
+    fn is_corrupt(&self) -> bool {
+        matches!(self, Self::Sqlite(err) if is_corrupt(err))
+    }
+}
+
+impl std::fmt::Display for OpenDbError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sqlite(err) => write!(f, "{err}"),
+            Self::Other(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl From<rusqlite::Error> for OpenDbError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Sqlite(err)
+    }
+}
+
 fn wal_path_for(db_path: &Path) -> PathBuf {
     let mut os = db_path.as_os_str().to_os_string();
     os.push("-wal");
     PathBuf::from(os)
 }
 
-fn open_connection(path: &Path) -> Result<Connection, rusqlite::Error> {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+fn normalize_unix_secs(ts: i64) -> i64 {
+    if ts >= 100_000_000_000 {
+        ts / 1000
+    } else {
+        ts
     }
-    let conn = Connection::open(path)?;
+}
+
+fn parse_or_derive_uuid(raw: &str) -> uuid::Uuid {
+    let trimmed = raw.trim();
+    if let Ok(parsed) = uuid::Uuid::parse_str(trimmed) {
+        return parsed;
+    }
+    let digest = Sha256::digest(trimmed.as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes)
+}
+
+fn formal_task_kind_to_native(task_kind: &str) -> String {
+    match task_kind.trim() {
+        "dictation" | "" => "语音输入".into(),
+        "translateSpeech" => "翻译输入".into(),
+        "editSelection" => "选区编辑".into(),
+        "ask" => "智能助手".into(),
+        "polish" => "智能润色".into(),
+        "summary" => "会议纪要".into(),
+        "optimize" => "字幕 AI 优化".into(),
+        other => other.to_owned(),
+    }
+}
+
+fn native_kind_to_formal(kind: &str) -> String {
+    match kind.trim() {
+        "语音输入" | "" => "dictation".into(),
+        "翻译输入" => "translateSpeech".into(),
+        "选区编辑" => "editSelection".into(),
+        "智能助手" => "ask".into(),
+        "智能润色" => "polish".into(),
+        "会议纪要" => "summary".into(),
+        "字幕 AI 优化" => "optimize".into(),
+        other => other.to_owned(),
+    }
+}
+
+fn formal_status_to_native(status: &str) -> String {
+    match status.trim() {
+        "succeeded" | "" => "已完成".into(),
+        "failed" => "失败".into(),
+        "cancelled" => "已取消".into(),
+        "recognized" => "已识别".into(),
+        "processed" => "已处理".into(),
+        other => other.to_owned(),
+    }
+}
+
+fn native_status_to_formal(status: &str) -> String {
+    match status.trim() {
+        "已完成" | "" => "succeeded".into(),
+        "失败" => "failed".into(),
+        "已取消" => "cancelled".into(),
+        "已识别" => "recognized".into(),
+        "已处理" => "processed".into(),
+        other => other.to_owned(),
+    }
+}
+
+fn formal_learning_status_to_native(status: &str) -> &'static str {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "pending" => "Pending",
+        "candidate" => "Candidate",
+        "active" => "Active",
+        "disabled" => "Disabled",
+        "rejected" => "Rejected",
+        _ => "None",
+    }
+}
+
+fn formal_audio_path_to_filename(audio_path: Option<&str>) -> String {
+    let Some(raw) = audio_path.map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    let name = raw
+        .strip_prefix("history-audio/")
+        .or_else(|| raw.strip_prefix("history-audio\\"))
+        .unwrap_or(raw);
+    if name.is_empty()
+        || name == "."
+        || name.contains("..")
+        || name.contains(['/', '\\', ':'])
+    {
+        return String::new();
+    }
+    name.to_owned()
+}
+
+fn parse_formal_smart_input(raw: Option<&str>) -> (String, String) {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (String::new(), String::new());
+    };
+    if text.starts_with('{')
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(text)
+        && let Some(obj) = val.as_object()
+    {
+        let input = obj
+            .get("input")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let output = obj
+            .get("output")
+            .or_else(|| obj.get("rawOutput"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if !input.is_empty() || !output.is_empty() {
+            return (input, output);
+        }
+    }
+    (text.to_owned(), String::new())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct FormalAssistantMeta {
+    turns: Vec<AssistantConversationTurn>,
+    service_id: Option<String>,
+    acp_session_id: Option<String>,
+    acp_provider_id: Option<String>,
+    acp_cwd: Option<String>,
+    acp_permission_mode: Option<String>,
+    acp_allow_web: Option<bool>,
+}
+
+impl FormalAssistantMeta {
+    fn is_meaningful(&self) -> bool {
+        !self.turns.is_empty()
+            || self.acp_session_id.is_some()
+            || self.acp_provider_id.is_some()
+            || self.acp_cwd.is_some()
+    }
+}
+
+fn parse_formal_assistant_meta(
+    assistant_meta_col: Option<&str>,
+    instruction: &str,
+    provider_id: &str,
+    model_id: &str,
+    output_text: &str,
+) -> (Option<String>, String) {
+    let parsed_from_col = assistant_meta_col
+        .map(str::trim)
+        .filter(|s| s.starts_with('{'))
+        .and_then(|raw| serde_json::from_str::<FormalAssistantMeta>(raw).ok())
+        .filter(FormalAssistantMeta::is_meaningful);
+    let parsed_from_instruction = if parsed_from_col.is_none() {
+        let trimmed = instruction.trim();
+        if trimmed.starts_with('{') {
+            serde_json::from_str::<FormalAssistantMeta>(trimmed)
+                .ok()
+                .filter(FormalAssistantMeta::is_meaningful)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let Some(mut formal) = parsed_from_col.or(parsed_from_instruction) else {
+        return (None, String::new());
+    };
+    // 正式版 assistant_meta.turns 包含最后一轮；原生版把最新一轮放在 Record.source/text，
+    // assistant_meta.turns 仅存放历史前置轮次，避免重开对话时末轮重复展示。
+    let latest_question = if formal
+        .turns
+        .last()
+        .is_some_and(|last| !output_text.trim().is_empty() && last.assistant.trim() == output_text.trim())
+    {
+        formal.turns.pop().map(|last| last.question)
+    } else {
+        formal.turns.last().map(|last| last.question.clone())
+    };
+    let service_id = formal
+        .service_id
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let pid = formal
+                .acp_provider_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| (!provider_id.trim().is_empty()).then_some(provider_id.trim()));
+            let mid = (!model_id.trim().is_empty()).then_some(model_id.trim());
+            match (pid, mid) {
+                (Some(p), Some(m)) => Some(format!("provider:{p}:{m}")),
+                _ => None,
+            }
+        });
+    let native_meta = AssistantConversationMeta {
+        turns: formal.turns,
+        service_id,
+        acp_session_id: formal.acp_session_id,
+        acp_cwd: formal.acp_cwd,
+        acp_permission_mode: formal.acp_permission_mode,
+        acp_allow_web: formal.acp_allow_web,
+    };
+    let encoded = serde_json::to_string(&native_meta).unwrap_or_default();
+    (latest_question, encoded)
+}
+
+#[derive(Serialize)]
+struct MigratedRecordPayload {
+    id: uuid::Uuid,
+    kind: String,
+    status: String,
+    text: String,
+    created_at: i64,
+    spoken_ms: u64,
+    source: String,
+    original: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    app_name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    audio_file: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    smart_input: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    smart_output: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    error: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    smart_processing_applied: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    final_text_confidence: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    final_text_source: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    correction_kind: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    assistant_meta: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    applied_rule_ids: Vec<uuid::Uuid>,
+    learning: &'static str,
+    pairs: Vec<(String, String)>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stats_excluded: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct RecordLearningExtract {
+    #[serde(default)]
+    learning: String,
+}
+
+fn table_exists(conn: &Connection, table: &str) -> Result<bool, rusqlite::Error> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        params![table],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|v| v != 0)
+}
+
+fn has_any_formal_table(conn: &Connection) -> Result<bool, rusqlite::Error> {
+    for table in [
+        "history_entries",
+        "correction_rules",
+        "usage_totals",
+        "preference_profiles",
+    ] {
+        if table_exists(conn, table)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn is_formal_v2_migrated(conn: &Connection) -> Result<bool, rusqlite::Error> {
+    if !table_exists(conn, "nsh_schema_meta")? {
+        return Ok(false);
+    }
+    let val: Option<String> = conn
+        .query_row(
+            "SELECT value FROM nsh_schema_meta WHERE key = ?1",
+            params![META_FORMAL_V2_MIGRATED],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(val.as_deref() == Some("1"))
+}
+
+fn reject_if_symlink(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("拒绝操作符号链接路径：{}", path.display()))
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("读取路径属性失败（{}）：{err}", path.display())),
+    }
+}
+
+fn replace_file_atomic(tmp_path: &Path, dest_path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
+        use windows::core::PCWSTR;
+        let src: Vec<u16> = tmp_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst: Vec<u16> = dest_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            MoveFileExW(
+                PCWSTR(src.as_ptr()),
+                PCWSTR(dst.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING,
+            )
+            .map_err(|_| io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(tmp_path, dest_path)
+    }
+}
+
+fn is_valid_sqlite_backup_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() < 100 {
+        return false;
+    }
+    let mut header = [0u8; 16];
+    File::open(path)
+        .and_then(|mut f| f.read_exact(&mut header))
+        .is_ok_and(|()| &header == b"SQLite format 3\0")
+}
+
+fn cleanup_sqlite_temp_files(tmp: &Path) {
+    let _ = std::fs::remove_file(tmp);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut os = tmp.as_os_str().to_os_string();
+        os.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(os));
+    }
+}
+
+/// 通过 SQLite Online Backup C API 把活跃源库（含未合并 WAL 页）完整写入独立单文件备份库。
+fn sqlite_online_backup(src: &Connection, dst: &mut Connection) -> Result<(), rusqlite::Error> {
+    use rusqlite::ffi;
+    // SAFETY: `src` 与 `dst` 为独立有效 SQLite 连接，backup 句柄在本函数内初始化并必定在返回前通过
+    // `sqlite3_backup_finish` 释放，期间 `dst` 未执行任何其他 SQLite API 调用。
+    unsafe {
+        let src_db = src.handle();
+        let dst_db = dst.handle();
+        let backup =
+            ffi::sqlite3_backup_init(dst_db, c"main".as_ptr(), src_db, c"main".as_ptr());
+        if backup.is_null() {
+            let rc = ffi::sqlite3_errcode(dst_db);
+            return Err(rusqlite::Error::SqliteFailure(ffi::Error::new(rc), None));
+        }
+        let mut step_rc;
+        let mut retries = 0u32;
+        loop {
+            step_rc = ffi::sqlite3_backup_step(backup, -1);
+            if matches!(step_rc, ffi::SQLITE_BUSY | ffi::SQLITE_LOCKED) && retries < 30 {
+                retries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
+            break;
+        }
+        let finish_rc = ffi::sqlite3_backup_finish(backup);
+        if step_rc != ffi::SQLITE_DONE {
+            return Err(rusqlite::Error::SqliteFailure(
+                ffi::Error::new(step_rc),
+                None,
+            ));
+        }
+        if finish_rc != ffi::SQLITE_OK {
+            return Err(rusqlite::Error::SqliteFailure(
+                ffi::Error::new(finish_rc),
+                None,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn backup_before_formal_migration(path: &Path, conn: &Connection) -> Result<(), OpenDbError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| OpenDbError::Other("无法定位历史数据库目录".into()))?;
+    reject_if_symlink(parent).map_err(OpenDbError::Other)?;
+    reject_if_symlink(path).map_err(OpenDbError::Other)?;
+    reject_if_symlink(&wal_path_for(path)).map_err(OpenDbError::Other)?;
+    let backup_path = parent.join(PRE_UPGRADE_BACKUP_FILE);
+    let replace_invalid_existing = match std::fs::symlink_metadata(&backup_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(OpenDbError::Other(
+                "历史升级备份路径为符号链接，已拒绝迁移".into(),
+            ));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(OpenDbError::Other(
+                "历史升级备份路径不是普通文件，已拒绝迁移".into(),
+            ));
+        }
+        Ok(_) => {
+            if is_valid_sqlite_backup_file(&backup_path) {
+                return Ok(());
+            }
+            true
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(OpenDbError::Other(format!("检查历史升级备份失败：{err}")));
+        }
+    };
+    if !path.is_file() {
+        return Ok(());
+    }
+    let tmp = parent.join(format!(
+        ".{}.{}.tmp",
+        PRE_UPGRADE_BACKUP_FILE,
+        uuid::Uuid::new_v4().simple()
+    ));
+    reject_if_symlink(&tmp).map_err(OpenDbError::Other)?;
+    let res = (|| -> Result<(), OpenDbError> {
+        let placeholder = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| OpenDbError::Other(format!("创建临时备份文件失败：{e}")))?;
+        drop(placeholder);
+        let mut dst_conn = Connection::open(&tmp)?;
+        dst_conn.execute_batch("PRAGMA busy_timeout=3000;")?;
+        sqlite_online_backup(conn, &mut dst_conn)?;
+        // 备份库切换为 DELETE 日志模式，确保 `.bak` 为无外部 `-wal`/`-shm` 依赖的单文件快照。
+        dst_conn.execute_batch("PRAGMA journal_mode=DELETE;")?;
+        drop(dst_conn);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut os = tmp.as_os_str().to_os_string();
+            os.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(os));
+        }
+        reject_if_symlink(&tmp).map_err(OpenDbError::Other)?;
+        // Windows 的 FlushFileBuffers 要求句柄具备写权限，不能用只读 File::open 调 sync_all。
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&tmp)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| OpenDbError::Other(format!("刷盘历史库备份失败：{e}")))?;
+        reject_if_symlink(&backup_path).map_err(OpenDbError::Other)?;
+        if replace_invalid_existing {
+            replace_file_atomic(&tmp, &backup_path)
+                .map_err(|e| OpenDbError::Other(format!("落盘历史库备份失败：{e}")))?;
+        } else {
+            std::fs::rename(&tmp, &backup_path)
+                .map_err(|e| OpenDbError::Other(format!("落盘历史库备份失败：{e}")))?;
+        }
+        Ok(())
+    })();
+    if res.is_err() {
+        cleanup_sqlite_temp_files(&tmp);
+    }
+    res
+}
+
+fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, rusqlite::Error> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<HashSet<_>, _>>()?;
+    Ok(cols)
+}
+
+fn ensure_formal_history_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let columns = table_columns(conn, "history_entries")?;
+    for (col, def) in [
+        ("final_text", "TEXT"),
+        ("final_text_baseline", "TEXT"),
+        ("final_text_confidence", "TEXT"),
+        ("final_text_source", "TEXT"),
+        ("final_text_observed_at", "INTEGER"),
+        ("smart_processing_applied", "INTEGER NOT NULL DEFAULT 0"),
+        ("learning_status", "TEXT NOT NULL DEFAULT 'none'"),
+        ("correction_kind", "TEXT"),
+        ("learning_scope", "TEXT"),
+        ("applied_rule_ids", "TEXT NOT NULL DEFAULT '[]'"),
+        ("smart_input", "TEXT"),
+        ("audio_path", "TEXT"),
+        ("assistant_meta", "TEXT"),
+    ] {
+        if !columns.contains(col) {
+            conn.execute(&format!("ALTER TABLE history_entries ADD COLUMN {col} {def}"), [])?;
+        }
+    }
+    Ok(())
+}
+
+fn ensure_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;
          PRAGMA foreign_keys=ON;
          PRAGMA synchronous=NORMAL;
          PRAGMA journal_size_limit=4194304;
          PRAGMA busy_timeout=3000;
+         CREATE TABLE IF NOT EXISTS nsh_schema_meta (
+           key TEXT PRIMARY KEY,
+           value TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS nsh_formal_id_map (
+           record_id TEXT PRIMARY KEY,
+           formal_id TEXT NOT NULL UNIQUE
+         );
          CREATE TABLE IF NOT EXISTS nsh_history_records (
            id TEXT PRIMARY KEY,
            created_at INTEGER NOT NULL,
@@ -112,8 +662,674 @@ fn open_connection(path: &Path) -> Result<Connection, rusqlite::Error> {
          CREATE TABLE IF NOT EXISTS nsh_preference_draft (
            id INTEGER PRIMARY KEY CHECK (id = 1),
            draft_text TEXT NOT NULL DEFAULT ''
+         );
+         CREATE TABLE IF NOT EXISTS history_entries (
+           id TEXT PRIMARY KEY,
+           created_at INTEGER NOT NULL,
+           task_kind TEXT NOT NULL,
+           source_text TEXT NOT NULL,
+           output_text TEXT NOT NULL,
+           final_text TEXT,
+           final_text_baseline TEXT,
+           final_text_confidence TEXT,
+           final_text_source TEXT,
+           final_text_observed_at INTEGER,
+           smart_processing_applied INTEGER NOT NULL DEFAULT 0,
+           learning_status TEXT NOT NULL DEFAULT 'none',
+           correction_kind TEXT,
+           learning_scope TEXT,
+           applied_rule_ids TEXT NOT NULL DEFAULT '[]',
+           smart_input TEXT,
+           instruction TEXT NOT NULL DEFAULT '',
+           app_name TEXT NOT NULL DEFAULT '',
+           process_name TEXT NOT NULL DEFAULT '',
+           provider_id TEXT NOT NULL DEFAULT '',
+           model_id TEXT NOT NULL DEFAULT '',
+           status TEXT NOT NULL,
+           error TEXT,
+           duration_ms INTEGER NOT NULL DEFAULT 0,
+           audio_path TEXT,
+           assistant_meta TEXT
+         );
+         CREATE INDEX IF NOT EXISTS history_created_at_idx ON history_entries(created_at DESC);
+         CREATE INDEX IF NOT EXISTS history_status_idx ON history_entries(status);
+         CREATE INDEX IF NOT EXISTS history_task_kind_created_at_idx ON history_entries(task_kind, created_at DESC);
+         CREATE TABLE IF NOT EXISTS usage_totals (
+           id INTEGER PRIMARY KEY CHECK (id = 1),
+           successful_actions INTEGER NOT NULL DEFAULT 0,
+           output_chars INTEGER NOT NULL DEFAULT 0,
+           spoken_duration_ms INTEGER NOT NULL DEFAULT 0,
+           estimated_time_saved_ms INTEGER NOT NULL DEFAULT 0
          );",
     )?;
+    ensure_formal_history_columns(conn)?;
+    Ok(())
+}
+
+fn formal_entry_id(conn: &Connection, record_id: &uuid::Uuid) -> Result<String, rusqlite::Error> {
+    let record_id_str = record_id.to_string();
+    let mapped: Option<String> = conn
+        .query_row(
+            "SELECT formal_id FROM nsh_formal_id_map WHERE record_id = ?1",
+            params![&record_id_str],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(mapped.unwrap_or(record_id_str))
+}
+
+fn migrate_formal_v2_in_tx(conn: &mut Connection) -> Result<(), OpenDbError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if is_formal_v2_migrated(&tx)? {
+        tx.commit()?;
+        return Ok(());
+    }
+
+    // 1. 迁移正式版 history_entries（含可选 correction_samples 词对）至 nsh_history_records
+    if table_exists(&tx, "history_entries")? {
+        let mut samples_by_entry: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        if table_exists(&tx, "correction_samples")? {
+            let sample_cols = table_columns(&tx, "correction_samples")?;
+            let has_status = sample_cols.contains("learning_status");
+            let sql = if has_status {
+                "SELECT entry_id, before_text, after_text FROM correction_samples
+                 WHERE learning_status != 'rejected' ORDER BY created_at ASC"
+            } else {
+                "SELECT entry_id, before_text, after_text FROM correction_samples ORDER BY created_at ASC"
+            };
+            let mut stmt = tx.prepare(sql)?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (entry_id, before, after) = row?;
+                if !before.trim().is_empty() && !after.trim().is_empty() && before != after {
+                    let list = samples_by_entry.entry(entry_id).or_default();
+                    let pair = (before, after);
+                    if !list.contains(&pair) {
+                        list.push(pair);
+                    }
+                }
+            }
+        }
+
+        struct FormalHistoryRow {
+            raw_id: String,
+            raw_created_at: i64,
+            task_kind: String,
+            source_text: String,
+            output_text: String,
+            final_text: Option<String>,
+            smart_applied: i64,
+            learning_status: String,
+            correction_kind: Option<String>,
+            applied_rule_ids_raw: String,
+            smart_input_raw: Option<String>,
+            instruction: String,
+            app_name: String,
+            process_name: String,
+            provider_id: String,
+            model_id: String,
+            status: String,
+            error: Option<String>,
+            duration_ms: i64,
+            audio_path: Option<String>,
+            assistant_meta_col: Option<String>,
+            final_text_confidence: Option<String>,
+            final_text_source: Option<String>,
+        }
+
+        let formal_rows = {
+            let mut stmt = tx.prepare(
+                "SELECT id, created_at, task_kind, source_text, output_text, final_text,
+                        smart_processing_applied, learning_status, correction_kind,
+                        applied_rule_ids, smart_input, instruction, app_name, process_name,
+                        provider_id, model_id, status, error, duration_ms, audio_path,
+                        assistant_meta, final_text_confidence, final_text_source
+                 FROM history_entries
+                 ORDER BY created_at DESC",
+            )?;
+            let mapped = stmt.query_map([], |row| {
+                Ok(FormalHistoryRow {
+                    raw_id: row.get(0)?,
+                    raw_created_at: row.get(1)?,
+                    task_kind: row.get(2)?,
+                    source_text: row.get(3)?,
+                    output_text: row.get(4)?,
+                    final_text: row.get(5)?,
+                    smart_applied: row.get(6)?,
+                    learning_status: row.get(7)?,
+                    correction_kind: row.get(8)?,
+                    applied_rule_ids_raw: row.get(9)?,
+                    smart_input_raw: row.get(10)?,
+                    instruction: row.get(11)?,
+                    app_name: row.get(12)?,
+                    process_name: row.get(13)?,
+                    provider_id: row.get(14)?,
+                    model_id: row.get(15)?,
+                    status: row.get(16)?,
+                    error: row.get(17)?,
+                    duration_ms: row.get(18)?,
+                    audio_path: row.get(19)?,
+                    assistant_meta_col: row.get(20)?,
+                    final_text_confidence: row.get(21)?,
+                    final_text_source: row.get(22)?,
+                })
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut insert_rec = tx.prepare(
+            "INSERT OR IGNORE INTO nsh_history_records (id, created_at, payload_json) VALUES (?1, ?2, ?3)",
+        )?;
+        let mut insert_id_map = tx.prepare(
+            "INSERT OR IGNORE INTO nsh_formal_id_map (record_id, formal_id) VALUES (?1, ?2)",
+        )?;
+        for FormalHistoryRow {
+            raw_id,
+            raw_created_at,
+            task_kind,
+            source_text,
+            output_text,
+            final_text,
+            smart_applied,
+            learning_status,
+            correction_kind,
+            applied_rule_ids_raw,
+            smart_input_raw,
+            instruction,
+            app_name,
+            process_name,
+            provider_id,
+            model_id,
+            status,
+            error,
+            duration_ms,
+            audio_path,
+            assistant_meta_col,
+            final_text_confidence,
+            final_text_source,
+        } in formal_rows
+        {
+            let id = parse_or_derive_uuid(&raw_id);
+            let created_at = normalize_unix_secs(raw_created_at);
+            let kind = formal_task_kind_to_native(&task_kind);
+            let native_status = formal_status_to_native(&status);
+            let is_ask = task_kind.trim() == "ask" || kind == "智能助手";
+            let is_edit = task_kind.trim() == "editSelection" || kind == "选区编辑";
+
+            let (latest_meta_question, assistant_meta) = if is_ask {
+                parse_formal_assistant_meta(
+                    assistant_meta_col.as_deref(),
+                    &instruction,
+                    &provider_id,
+                    &model_id,
+                    &output_text,
+                )
+            } else {
+                (None, String::new())
+            };
+
+            let (text, original) = match final_text.as_deref().filter(|ft| !ft.is_empty() && *ft != output_text) {
+                Some(ft) => (ft.to_owned(), output_text.clone()),
+                None => (output_text.clone(), String::new()),
+            };
+
+            let source = if is_ask {
+                latest_meta_question
+                    .filter(|q| !q.trim().is_empty())
+                    .or_else(|| {
+                        let trimmed = instruction.trim();
+                        (!trimmed.is_empty() && !trimmed.starts_with('{')).then(|| trimmed.to_owned())
+                    })
+                    .unwrap_or(source_text)
+            } else if is_edit {
+                if !source_text.is_empty() {
+                    source_text
+                } else {
+                    instruction
+                }
+            } else if !source_text.is_empty() && (source_text != output_text || output_text.is_empty()) {
+                source_text
+            } else {
+                String::new()
+            };
+
+            let resolved_app = if !app_name.trim().is_empty() {
+                app_name
+            } else {
+                process_name
+            };
+            let (smart_input, smart_output) = parse_formal_smart_input(smart_input_raw.as_deref());
+            let applied_rule_ids: Vec<uuid::Uuid> =
+                serde_json::from_str::<Vec<String>>(&applied_rule_ids_raw)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| parse_or_derive_uuid(&s))
+                    .collect();
+            let pairs = samples_by_entry.remove(&raw_id).unwrap_or_default();
+
+            let payload = MigratedRecordPayload {
+                id,
+                kind,
+                status: native_status,
+                text,
+                created_at,
+                spoken_ms: duration_ms.max(0) as u64,
+                source,
+                original,
+                app_name: resolved_app,
+                audio_file: formal_audio_path_to_filename(audio_path.as_deref()),
+                smart_input,
+                smart_output,
+                error: error.unwrap_or_default(),
+                smart_processing_applied: smart_applied != 0,
+                final_text_confidence: final_text_confidence.unwrap_or_default(),
+                final_text_source: final_text_source.unwrap_or_default(),
+                correction_kind: correction_kind.unwrap_or_default(),
+                assistant_meta,
+                applied_rule_ids,
+                learning: formal_learning_status_to_native(&learning_status),
+                pairs,
+                stats_excluded: false,
+            };
+            let json = serde_json::to_string(&payload).map_err(|e| {
+                OpenDbError::Other(format!("序列化迁移历史记录（{raw_id}）失败：{e}"))
+            })?;
+            serde_json::from_str::<Record>(&json).map_err(|e| {
+                OpenDbError::Other(format!("校验迁移历史记录（{raw_id}）失败：{e}"))
+            })?;
+            let record_id_str = id.to_string();
+            insert_rec.execute(params![&record_id_str, created_at, json])?;
+            if raw_id != record_id_str {
+                insert_id_map.execute(params![&record_id_str, &raw_id])?;
+            }
+        }
+    }
+
+    // 2. 迁移正式版 correction_rules 至 nsh_learned_rules
+    if table_exists(&tx, "correction_rules")? {
+        let formal_rules = {
+            let mut stmt = tx.prepare(
+                "SELECT id, before_text, after_text, app_name, scope, origin, status,
+                        evidence_count, confirmed_count, negative_count, created_at, last_used_at
+                 FROM correction_rules
+                 ORDER BY created_at DESC",
+            )?;
+            let mapped = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, i64>(9)?,
+                    row.get::<_, i64>(10)?,
+                    row.get::<_, Option<i64>>(11)?,
+                ))
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut insert_rule = tx.prepare(
+            "INSERT OR IGNORE INTO nsh_learned_rules (id, created_at, payload_json) VALUES (?1, ?2, ?3)",
+        )?;
+        for (
+            raw_id,
+            before_text,
+            after_text,
+            app_name,
+            scope,
+            origin,
+            status,
+            evidence_count,
+            confirmed_count,
+            negative_count,
+            created_at,
+            last_used_at,
+        ) in formal_rules
+        {
+            if status.trim().eq_ignore_ascii_case("rejected") {
+                continue;
+            }
+            if before_text.trim().is_empty()
+                || after_text.trim().is_empty()
+                || before_text == after_text
+            {
+                continue;
+            }
+            let id = parse_or_derive_uuid(&raw_id);
+            let created_secs = normalize_unix_secs(created_at);
+            let (active, candidate) = match status.trim().to_ascii_lowercase().as_str() {
+                "active" => (true, false),
+                "candidate" => (false, true),
+                _ => (false, false),
+            };
+            let norm_scope = if scope.trim().eq_ignore_ascii_case("global") {
+                "global".to_owned()
+            } else {
+                "app".to_owned()
+            };
+            let norm_origin = if origin.trim().eq_ignore_ascii_case("manual") {
+                "manual".to_owned()
+            } else {
+                "observed".to_owned()
+            };
+            let seen_apps = if !app_name.trim().is_empty() {
+                vec![app_name.trim().to_owned()]
+            } else {
+                Vec::new()
+            };
+            let rule = LearnedRule {
+                id,
+                record_id: None,
+                pairs: vec![(before_text, after_text)],
+                app_name,
+                scope: norm_scope,
+                scope_locked_app: false,
+                origin: norm_origin,
+                active,
+                candidate,
+                evidence_count: evidence_count.max(0) as u32,
+                confirmed_count: confirmed_count.max(0) as u32,
+                negative_count: negative_count.max(0) as u32,
+                created_at: created_secs,
+                last_used_at: last_used_at.map(normalize_unix_secs),
+                seen_apps,
+            };
+            let json = serde_json::to_string(&rule).map_err(|e| {
+                OpenDbError::Other(format!("序列化迁移学习规则（{raw_id}）失败：{e}"))
+            })?;
+            insert_rule.execute(params![id.to_string(), created_secs, json])?;
+        }
+    }
+
+    // 3. 迁移正式版 usage_totals 至 nsh_usage_totals（与现有统计取大值，绝不丢数也不重复翻倍）
+    if table_exists(&tx, "usage_totals")? {
+        let formal_totals: Option<(i64, i64, i64, i64)> = tx
+            .query_row(
+                "SELECT successful_actions, output_chars, spoken_duration_ms, estimated_time_saved_ms
+                 FROM usage_totals WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        if let Some((f_actions, f_chars, f_spoken, f_saved)) = formal_totals {
+            let existing: Option<(i64, i64, i64, i64)> = tx
+                .query_row(
+                    "SELECT actions, chars, spoken_ms, saved_ms FROM nsh_usage_totals WHERE id = 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
+            let (actions, chars, spoken, saved) = match existing {
+                Some((e_a, e_c, e_sp, e_sa)) => (
+                    e_a.max(f_actions).max(0),
+                    e_c.max(f_chars).max(0),
+                    e_sp.max(f_spoken).max(0),
+                    e_sa.max(f_saved).max(0),
+                ),
+                None => (
+                    f_actions.max(0),
+                    f_chars.max(0),
+                    f_spoken.max(0),
+                    f_saved.max(0),
+                ),
+            };
+            tx.execute(
+                "INSERT INTO nsh_usage_totals (id, actions, chars, spoken_ms, saved_ms)
+                 VALUES (1, ?1, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET
+                   actions = excluded.actions,
+                   chars = excluded.chars,
+                   spoken_ms = excluded.spoken_ms,
+                   saved_ms = excluded.saved_ms",
+                params![actions, chars, spoken, saved],
+            )?;
+        }
+    }
+
+    // 4. 迁移正式版 preference_profiles 表达偏好草稿（仅当 nsh_preference_draft 为空）
+    if table_exists(&tx, "preference_profiles")? {
+        let existing_draft: String = tx
+            .query_row(
+                "SELECT draft_text FROM nsh_preference_draft WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        if existing_draft.trim().is_empty() {
+            let formal_draft: Option<String> = match tx
+                .query_row(
+                    "SELECT summary_text FROM preference_profiles
+                     WHERE status = 'draft' AND trim(summary_text) != ''
+                     ORDER BY created_at DESC LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?
+            {
+                Some(summary) => Some(summary),
+                None => tx
+                    .query_row(
+                        "SELECT summary_text FROM preference_profiles
+                         WHERE status = 'active' AND trim(summary_text) != ''
+                         ORDER BY COALESCE(confirmed_at, created_at) DESC LIMIT 1",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()?,
+            };
+            if let Some(summary) = formal_draft.filter(|s| !s.trim().is_empty()) {
+                tx.execute(
+                    "INSERT INTO nsh_preference_draft (id, draft_text) VALUES (1, ?1)
+                     ON CONFLICT(id) DO UPDATE SET draft_text = excluded.draft_text",
+                    params![summary],
+                )?;
+            }
+        }
+    }
+
+    tx.execute(
+        "INSERT OR REPLACE INTO nsh_schema_meta (key, value) VALUES (?1, '1')",
+        params![META_FORMAL_V2_MIGRATED],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn backfill_nsh_to_formal_in_tx(conn: &mut Connection) -> Result<(), rusqlite::Error> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if is_formal_v2_migrated(&tx)? {
+        tx.commit()?;
+        return Ok(());
+    }
+    let existing_jsons: Vec<String> = {
+        let mut stmt = tx.prepare("SELECT payload_json FROM nsh_history_records ORDER BY created_at DESC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for raw in existing_jsons {
+        if let Ok(rec) = serde_json::from_str::<Record>(&raw) {
+            upsert_formal_history_entry(&tx, &rec, &raw)?;
+        }
+    }
+    if let Some(totals) = load_totals(&tx)? {
+        upsert_formal_usage_totals(&tx, totals)?;
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO nsh_schema_meta (key, value) VALUES (?1, '1')",
+        params![META_FORMAL_V2_MIGRATED],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn upsert_formal_history_entry(
+    conn: &Connection,
+    rec: &Record,
+    rec_json: &str,
+) -> Result<(), rusqlite::Error> {
+    let entry_id = formal_entry_id(conn, &rec.id)?;
+    let task_kind = native_kind_to_formal(&rec.kind);
+    let status = native_status_to_formal(&rec.status);
+    let (output_text, final_text): (&str, Option<&str>) = if !rec.original.is_empty() {
+        (&rec.original, Some(rec.text.as_str()))
+    } else {
+        (&rec.text, None)
+    };
+    let source_text: &str = if !rec.source.is_empty() {
+        &rec.source
+    } else {
+        output_text
+    };
+    let smart_applied = rec.smart_processing_applied
+        || task_kind == "ask"
+        || (!rec.source.is_empty() && rec.source != output_text);
+    let instruction: &str = if task_kind == "ask" {
+        &rec.source
+    } else {
+        ""
+    };
+    let error: Option<&str> = (!rec.error.is_empty()).then_some(rec.error.as_str());
+    let audio_path: Option<String> =
+        (!rec.audio_file.is_empty()).then(|| format!("history-audio/{}", rec.audio_file));
+    let assistant_meta: Option<&str> =
+        (!rec.assistant_meta.is_empty()).then_some(rec.assistant_meta.as_str());
+    let final_conf: Option<&str> =
+        (!rec.final_text_confidence.is_empty()).then_some(rec.final_text_confidence.as_str());
+    let final_src: Option<&str> =
+        (!rec.final_text_source.is_empty()).then_some(rec.final_text_source.as_str());
+    let corr_kind: Option<&str> =
+        (!rec.correction_kind.is_empty()).then_some(rec.correction_kind.as_str());
+    let applied_ids = serde_json::to_string(
+        &rec.applied_rule_ids
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap_or_else(|_| "[]".into());
+    let smart_input: Option<String> = if !rec.smart_input.is_empty() {
+        if !rec.smart_output.is_empty() {
+            Some(
+                serde_json::json!({
+                    "input": rec.smart_input,
+                    "output": rec.smart_output,
+                })
+                .to_string(),
+            )
+        } else {
+            Some(rec.smart_input.clone())
+        }
+    } else {
+        None
+    };
+    let learning_status = serde_json::from_str::<RecordLearningExtract>(rec_json)
+        .ok()
+        .map(|x| x.learning.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "pending" | "candidate" | "active" | "disabled" | "rejected"))
+        .unwrap_or_else(|| "none".into());
+
+    conn.execute(
+        "INSERT INTO history_entries
+         (id, created_at, task_kind, source_text, output_text, final_text,
+          final_text_confidence, final_text_source, smart_processing_applied,
+          learning_status, correction_kind, applied_rule_ids, smart_input,
+          instruction, app_name, process_name, provider_id, model_id,
+          status, error, duration_ms, audio_path, assistant_meta)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, '', '', '', ?16, ?17, ?18, ?19, ?20)
+         ON CONFLICT(id) DO UPDATE SET
+           created_at = excluded.created_at,
+           task_kind = excluded.task_kind,
+           source_text = excluded.source_text,
+           output_text = excluded.output_text,
+           final_text = excluded.final_text,
+           final_text_confidence = excluded.final_text_confidence,
+           final_text_source = excluded.final_text_source,
+           smart_processing_applied = excluded.smart_processing_applied,
+           learning_status = excluded.learning_status,
+           correction_kind = excluded.correction_kind,
+           applied_rule_ids = excluded.applied_rule_ids,
+           smart_input = excluded.smart_input,
+           instruction = excluded.instruction,
+           app_name = excluded.app_name,
+           status = excluded.status,
+           error = excluded.error,
+           duration_ms = excluded.duration_ms,
+           audio_path = excluded.audio_path,
+           assistant_meta = excluded.assistant_meta",
+        params![
+            entry_id,
+            rec.created_at,
+            task_kind,
+            source_text,
+            output_text,
+            final_text,
+            final_conf,
+            final_src,
+            i64::from(smart_applied),
+            learning_status,
+            corr_kind,
+            applied_ids,
+            smart_input,
+            instruction,
+            rec.app_name,
+            status,
+            error,
+            rec.spoken_ms as i64,
+            audio_path,
+            assistant_meta,
+        ],
+    )?;
+    Ok(())
+}
+
+fn upsert_formal_usage_totals(conn: &Connection, totals: UsageTotals) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "INSERT INTO usage_totals (id, successful_actions, output_chars, spoken_duration_ms, estimated_time_saved_ms)
+         VALUES (1, ?1, ?2, ?3, ?4)
+         ON CONFLICT(id) DO UPDATE SET
+           successful_actions = excluded.successful_actions,
+           output_chars = excluded.output_chars,
+           spoken_duration_ms = excluded.spoken_duration_ms,
+           estimated_time_saved_ms = excluded.estimated_time_saved_ms",
+        params![
+            totals.actions as i64,
+            totals.chars as i64,
+            totals.spoken_ms as i64,
+            totals.saved_ms as i64,
+        ],
+    )?;
+    Ok(())
+}
+
+fn open_connection(path: &Path) -> Result<Connection, OpenDbError> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut conn = Connection::open(path)?;
+    conn.execute_batch("PRAGMA busy_timeout=3000;")?;
+    let already_migrated = is_formal_v2_migrated(&conn)?;
+    let has_formal = !already_migrated && has_any_formal_table(&conn)?;
+    if has_formal {
+        // 任何 schema/数据变更前先做原子在线备份（拒绝符号链接，不覆盖已有有效备份）。
+        backup_before_formal_migration(path, &conn)?;
+    }
+    ensure_schema(&conn)?;
+    if has_formal {
+        migrate_formal_v2_in_tx(&mut conn)?;
+    } else if !already_migrated {
+        backfill_nsh_to_formal_in_tx(&mut conn)?;
+    }
     if std::fs::metadata(wal_path_for(path))
         .map(|m| m.len())
         .unwrap_or(0)
@@ -181,18 +1397,31 @@ fn quarantine_corrupt_db(path: &Path) -> String {
     if let Some(dir) = path.parent() {
         let _ = std::fs::write(
             dir.join(RECOVERY_NOTICE_FILE),
-            serde_json::json!({ "notice": notice }).to_string(),
+            serde_json::json!({
+                "notice": notice,
+                "message": notice,
+                "createdAt": ts,
+            })
+            .to_string(),
         );
     }
     notice
 }
 
+fn read_recovery_notice(dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(dir.join(RECOVERY_NOTICE_FILE)).ok()?;
+    let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    val.get("notice")
+        .or_else(|| val.get("message"))
+        .and_then(|n| n.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 pub fn load_from(dir: &Path) -> LoadedHistoryDb {
     let path = db_path_in(dir);
-    let mut recovery_notice = std::fs::read_to_string(dir.join(RECOVERY_NOTICE_FILE))
-        .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|v| v.get("notice").and_then(|n| n.as_str()).map(str::to_owned));
+    let mut recovery_notice = read_recovery_notice(dir);
     let key = normalize_db_path(&path);
     let mut slot = lock_cached();
     let read_all = |conn: &Connection| -> Result<
@@ -228,34 +1457,39 @@ pub fn load_from(dir: &Path) -> LoadedHistoryDb {
         slot.take();
     }
 
-    let open_and_read = |slot: &mut Option<(PathBuf, Connection)>| {
+    let open_and_read = |slot: &mut Option<(PathBuf, Connection)>| -> Result<_, OpenDbError> {
         let conn = open_connection(&path)?;
         let loaded = read_all(&conn)?;
         *slot = Some((key.clone(), conn));
-        Ok::<_, rusqlite::Error>(loaded)
+        Ok(loaded)
     };
 
     let loaded = match open_and_read(&mut slot) {
         Ok(data) => data,
-        Err(err) if is_corrupt(&err) => {
+        Err(err) if err.is_corrupt() => {
             drop(slot);
             let notice = quarantine_corrupt_db(&path);
             recovery_notice = Some(notice);
             let mut retry_slot = lock_cached();
             match open_and_read(&mut retry_slot) {
                 Ok(data) => data,
-                Err(_) => {
+                Err(retry_err) => {
                     return LoadedHistoryDb {
-                        recovery_notice,
+                        recovery_notice: Some(format!(
+                            "{}（重建后仍无法打开：{retry_err}）",
+                            recovery_notice.unwrap_or_default()
+                        )),
                         writable: false,
                         ..Default::default()
                     };
                 }
             }
         }
-        Err(_) => {
+        Err(err) => {
             return LoadedHistoryDb {
-                recovery_notice,
+                recovery_notice: Some(format!(
+                    "历史数据库打开或迁移失败，已切换为只读保护：{err}"
+                )),
                 writable: false,
                 ..Default::default()
             };
@@ -344,7 +1578,7 @@ pub fn save_expression_draft(dir: &Path, draft: &str) -> Result<(), String> {
     })
 }
 
-/// 在单事务内原子提交历史记录增删改与学习规则全量快照，防止磁盘与内存状态分裂。
+/// 在单事务内原子提交历史记录增删改与学习规则全量快照，并同步正式版 `history_entries` 表。
 pub fn commit_history_and_rules(
     dir: &Path,
     delete_id: Option<uuid::Uuid>,
@@ -355,11 +1589,24 @@ pub fn commit_history_and_rules(
     with_connection(&db_path_in(dir), |conn| {
         let tx = conn.transaction().map_err(|e| format!("写入历史事务失败：{e}"))?;
         if let Some(id) = delete_id {
+            let id_str = id.to_string();
+            let formal_id = formal_entry_id(&tx, &id)
+                .map_err(|e| format!("查询正式历史映射失败：{e}"))?;
             tx.execute(
                 "DELETE FROM nsh_history_records WHERE id = ?1",
-                params![id.to_string()],
+                params![&id_str],
             )
             .map_err(|e| format!("删除历史记录失败：{e}"))?;
+            tx.execute(
+                "DELETE FROM history_entries WHERE id = ?1",
+                params![&formal_id],
+            )
+            .map_err(|e| format!("同步删除正式历史记录失败：{e}"))?;
+            tx.execute(
+                "DELETE FROM nsh_formal_id_map WHERE record_id = ?1",
+                params![&id_str],
+            )
+            .map_err(|e| format!("清理正式历史映射失败：{e}"))?;
         }
         if !upsert_records.is_empty() {
             let mut stmt = tx
@@ -367,8 +1614,10 @@ pub fn commit_history_and_rules(
                 .map_err(|e| format!("准备写入历史失败：{e}"))?;
             for rec in upsert_records.iter().filter(|r| !r.is_transient()) {
                 let json = serde_json::to_string(rec).map_err(|e| e.to_string())?;
-                stmt.execute(params![rec.id.to_string(), rec.created_at, json])
+                stmt.execute(params![rec.id.to_string(), rec.created_at, &json])
                     .map_err(|e| format!("保存历史记录失败：{e}"))?;
+                upsert_formal_history_entry(&tx, rec, &json)
+                    .map_err(|e| format!("同步正式历史记录失败：{e}"))?;
             }
         }
         if let Some(rules) = rules {
@@ -387,7 +1636,7 @@ pub fn commit_history_and_rules(
     })
 }
 
-/// 在单事务内原子清空全部历史记录与学习规则。
+/// 在单事务内原子清空全部历史记录与学习规则，并同步清空正式版 `history_entries` 与 `correction_rules`。
 pub fn clear_all_history_and_rules(dir: &Path) -> Result<(), String> {
     let _guard = crate::settings_ext::try_enter_data_write()?;
     with_connection(&db_path_in(dir), |conn| {
@@ -396,6 +1645,14 @@ pub fn clear_all_history_and_rules(dir: &Path) -> Result<(), String> {
             .map_err(|e| format!("清空历史记录失败：{e}"))?;
         tx.execute("DELETE FROM nsh_learned_rules", [])
             .map_err(|e| format!("清空学习规则失败：{e}"))?;
+        tx.execute("DELETE FROM history_entries", [])
+            .map_err(|e| format!("同步清空正式历史记录失败：{e}"))?;
+        tx.execute("DELETE FROM nsh_formal_id_map", [])
+            .map_err(|e| format!("清空正式历史映射失败：{e}"))?;
+        if table_exists(&tx, "correction_rules").unwrap_or(false) {
+            tx.execute("DELETE FROM correction_rules", [])
+                .map_err(|e| format!("同步清空正式学习规则失败：{e}"))?;
+        }
         tx.commit().map_err(|e| format!("提交清空历史事务失败：{e}"))
     })
 }
@@ -406,16 +1663,44 @@ pub fn save_all_records(dir: &Path, records: &[Record]) -> Result<(), String> {
         let tx = conn.transaction().map_err(|e| format!("写入历史事务失败：{e}"))?;
         tx.execute("DELETE FROM nsh_history_records", [])
             .map_err(|e| format!("更新历史记录失败：{e}"))?;
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS _nsh_keep_history_ids (id TEXT PRIMARY KEY);
+             DELETE FROM _nsh_keep_history_ids;",
+        )
+        .map_err(|e| format!("准备同步正式历史失败：{e}"))?;
         {
             let mut stmt = tx
                 .prepare("INSERT OR REPLACE INTO nsh_history_records (id, created_at, payload_json) VALUES (?1, ?2, ?3)")
                 .map_err(|e| format!("准备写入历史失败：{e}"))?;
+            let mut keep_stmt = tx
+                .prepare("INSERT OR IGNORE INTO _nsh_keep_history_ids (id) VALUES (?1)")
+                .map_err(|e| format!("准备同步历史索引失败：{e}"))?;
             for rec in records.iter().filter(|r| !r.is_transient()) {
+                let id_str = rec.id.to_string();
+                let formal_id = formal_entry_id(&tx, &rec.id)
+                    .map_err(|e| format!("查询正式历史映射失败：{e}"))?;
                 let json = serde_json::to_string(rec).map_err(|e| e.to_string())?;
-                stmt.execute(params![rec.id.to_string(), rec.created_at, json])
+                stmt.execute(params![&id_str, rec.created_at, &json])
                     .map_err(|e| format!("保存历史记录失败：{e}"))?;
+                keep_stmt
+                    .execute(params![&formal_id])
+                    .map_err(|e| format!("记录保留历史索引失败：{e}"))?;
+                upsert_formal_history_entry(&tx, rec, &json)
+                    .map_err(|e| format!("同步正式历史记录失败：{e}"))?;
             }
         }
+        tx.execute(
+            "DELETE FROM history_entries WHERE id NOT IN (SELECT id FROM _nsh_keep_history_ids)",
+            [],
+        )
+        .map_err(|e| format!("清理已删除的正式历史记录失败：{e}"))?;
+        tx.execute(
+            "DELETE FROM nsh_formal_id_map WHERE formal_id NOT IN (SELECT id FROM _nsh_keep_history_ids)",
+            [],
+        )
+        .map_err(|e| format!("清理已删除的正式历史映射失败：{e}"))?;
+        tx.execute("DELETE FROM _nsh_keep_history_ids", [])
+            .map_err(|e| format!("清理临时历史索引失败：{e}"))?;
         tx.commit().map_err(|e| format!("提交历史记录失败：{e}"))
     })
 }
@@ -427,24 +1712,41 @@ pub fn upsert_record(dir: &Path, record: &Record) -> Result<(), String> {
     let _guard = crate::settings_ext::try_enter_data_write()?;
     with_connection(&db_path_in(dir), |conn| {
         let json = serde_json::to_string(record).map_err(|e| e.to_string())?;
-        conn.execute(
+        let tx = conn.transaction().map_err(|e| format!("写入历史事务失败：{e}"))?;
+        tx.execute(
             "INSERT OR REPLACE INTO nsh_history_records (id, created_at, payload_json) VALUES (?1, ?2, ?3)",
-            params![record.id.to_string(), record.created_at, json],
+            params![record.id.to_string(), record.created_at, &json],
         )
         .map_err(|e| format!("保存历史记录失败：{e}"))?;
-        Ok(())
+        upsert_formal_history_entry(&tx, record, &json)
+            .map_err(|e| format!("同步正式历史记录失败：{e}"))?;
+        tx.commit().map_err(|e| format!("提交历史记录失败：{e}"))
     })
 }
 
 pub fn delete_record(dir: &Path, id: uuid::Uuid) -> Result<(), String> {
     let _guard = crate::settings_ext::try_enter_data_write()?;
     with_connection(&db_path_in(dir), |conn| {
-        conn.execute(
+        let id_str = id.to_string();
+        let tx = conn.transaction().map_err(|e| format!("删除历史事务失败：{e}"))?;
+        let formal_id = formal_entry_id(&tx, &id)
+            .map_err(|e| format!("查询正式历史映射失败：{e}"))?;
+        tx.execute(
             "DELETE FROM nsh_history_records WHERE id = ?1",
-            params![id.to_string()],
+            params![&id_str],
         )
         .map_err(|e| format!("删除历史记录失败：{e}"))?;
-        Ok(())
+        tx.execute(
+            "DELETE FROM history_entries WHERE id = ?1",
+            params![&formal_id],
+        )
+        .map_err(|e| format!("同步删除正式历史记录失败：{e}"))?;
+        tx.execute(
+            "DELETE FROM nsh_formal_id_map WHERE record_id = ?1",
+            params![&id_str],
+        )
+        .map_err(|e| format!("清理正式历史映射失败：{e}"))?;
+        tx.commit().map_err(|e| format!("提交删除历史事务失败：{e}"))
     })
 }
 
@@ -471,7 +1773,8 @@ pub fn save_all_rules(dir: &Path, rules: &[LearnedRule]) -> Result<(), String> {
 pub fn save_totals(dir: &Path, totals: UsageTotals) -> Result<(), String> {
     let _guard = crate::settings_ext::try_enter_data_write()?;
     with_connection(&db_path_in(dir), |conn| {
-        conn.execute(
+        let tx = conn.transaction().map_err(|e| format!("写入统计事务失败：{e}"))?;
+        tx.execute(
             "INSERT INTO nsh_usage_totals (id, actions, chars, spoken_ms, saved_ms)
              VALUES (1, ?1, ?2, ?3, ?4)
              ON CONFLICT(id) DO UPDATE SET
@@ -487,7 +1790,9 @@ pub fn save_totals(dir: &Path, totals: UsageTotals) -> Result<(), String> {
             ],
         )
         .map_err(|e| format!("保存使用统计失败：{e}"))?;
-        Ok(())
+        upsert_formal_usage_totals(&tx, totals)
+            .map_err(|e| format!("同步正式使用统计失败：{e}"))?;
+        tx.commit().map_err(|e| format!("提交使用统计失败：{e}"))
     })
 }
 
@@ -540,6 +1845,439 @@ pub fn release_cached_connection() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn create_formal_v2_database(dir: &Path) {
+        let conn = Connection::open(db_path_in(dir)).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA foreign_keys=ON;
+             CREATE TABLE history_entries (
+               id TEXT PRIMARY KEY,
+               created_at INTEGER NOT NULL,
+               task_kind TEXT NOT NULL,
+               source_text TEXT NOT NULL,
+               output_text TEXT NOT NULL,
+               final_text TEXT,
+               final_text_baseline TEXT,
+               final_text_confidence TEXT,
+               final_text_source TEXT,
+               final_text_observed_at INTEGER,
+               smart_processing_applied INTEGER NOT NULL DEFAULT 0,
+               learning_status TEXT NOT NULL DEFAULT 'none',
+               correction_kind TEXT,
+               learning_scope TEXT,
+               applied_rule_ids TEXT NOT NULL DEFAULT '[]',
+               smart_input TEXT,
+               instruction TEXT NOT NULL DEFAULT '',
+               app_name TEXT NOT NULL DEFAULT '',
+               process_name TEXT NOT NULL DEFAULT '',
+               provider_id TEXT NOT NULL DEFAULT '',
+               model_id TEXT NOT NULL DEFAULT '',
+               status TEXT NOT NULL,
+               error TEXT,
+               duration_ms INTEGER NOT NULL DEFAULT 0,
+               audio_path TEXT,
+               assistant_meta TEXT
+             );
+             CREATE TABLE correction_samples (
+               id TEXT PRIMARY KEY,
+               entry_id TEXT NOT NULL,
+               before_text TEXT NOT NULL,
+               after_text TEXT NOT NULL,
+               app_name TEXT NOT NULL DEFAULT '',
+               origin TEXT NOT NULL DEFAULT 'manual',
+               confidence TEXT NOT NULL DEFAULT 'confirmed',
+               capture_confidence TEXT NOT NULL DEFAULT 'confirmed',
+               learning_status TEXT NOT NULL DEFAULT 'active',
+               correction_kind TEXT NOT NULL DEFAULT 'lexical',
+               normalized_before TEXT NOT NULL DEFAULT '',
+               normalized_after TEXT NOT NULL DEFAULT '',
+               pair_key TEXT NOT NULL DEFAULT '',
+               rule_key TEXT NOT NULL DEFAULT '',
+               scope TEXT NOT NULL DEFAULT 'app',
+               confirmed_at INTEGER,
+               created_at INTEGER NOT NULL,
+               FOREIGN KEY(entry_id) REFERENCES history_entries(id) ON DELETE CASCADE
+             );
+             CREATE TABLE correction_rules (
+               id TEXT PRIMARY KEY,
+               pair_key TEXT NOT NULL,
+               rule_key TEXT NOT NULL UNIQUE,
+               before_text TEXT NOT NULL,
+               after_text TEXT NOT NULL,
+               app_name TEXT NOT NULL DEFAULT '',
+               scope TEXT NOT NULL DEFAULT 'app',
+               origin TEXT NOT NULL DEFAULT 'observed',
+               status TEXT NOT NULL DEFAULT 'candidate',
+               evidence_count INTEGER NOT NULL DEFAULT 0,
+               confirmed_count INTEGER NOT NULL DEFAULT 0,
+               negative_count INTEGER NOT NULL DEFAULT 0,
+               created_at INTEGER NOT NULL,
+               updated_at INTEGER NOT NULL,
+               last_used_at INTEGER
+             );
+             CREATE TABLE preference_profiles (
+               id TEXT PRIMARY KEY,
+               scope TEXT NOT NULL,
+               app_name TEXT NOT NULL DEFAULT '',
+               summary_text TEXT NOT NULL,
+               profile_json TEXT NOT NULL,
+               status TEXT NOT NULL DEFAULT 'draft',
+               sample_count INTEGER NOT NULL DEFAULT 0,
+               generation_method TEXT NOT NULL DEFAULT 'llm',
+               created_at INTEGER NOT NULL,
+               confirmed_at INTEGER
+             );
+             CREATE TABLE history_rule_applications (
+               history_id TEXT NOT NULL,
+               rule_id TEXT NOT NULL,
+               before_text TEXT NOT NULL,
+               after_text TEXT NOT NULL,
+               created_at INTEGER NOT NULL,
+               negative_feedback_at INTEGER,
+               PRIMARY KEY(history_id, rule_id),
+               FOREIGN KEY(history_id) REFERENCES history_entries(id) ON DELETE CASCADE,
+               FOREIGN KEY(rule_id) REFERENCES correction_rules(id) ON DELETE CASCADE
+             );
+             CREATE TABLE usage_totals (
+               id INTEGER PRIMARY KEY CHECK (id = 1),
+               successful_actions INTEGER NOT NULL DEFAULT 0,
+               output_chars INTEGER NOT NULL DEFAULT 0,
+               spoken_duration_ms INTEGER NOT NULL DEFAULT 0,
+               estimated_time_saved_ms INTEGER NOT NULL DEFAULT 0
+             );",
+        )
+        .unwrap();
+
+        let dict_id = "11111111-1111-4111-8111-111111111111";
+        let ask_id = "22222222-2222-4222-8222-222222222222";
+        let fail_id = "33333333-3333-4333-8333-333333333333";
+        let rule_active_id = "44444444-4444-4444-8444-444444444444";
+        let rule_cand_id = "55555555-5555-4555-8555-555555555555";
+
+        let ask_meta = serde_json::json!({
+            "turns": [
+                { "question": "Rust 怎么做异步？", "userPayload": "Rust 怎么做异步？", "assistant": "使用 async/await 和 tokio。" },
+                { "question": "怎么取消任务？", "userPayload": "怎么取消任务？", "assistant": "使用 CancellationToken 或 JoinHandle::abort。" }
+            ],
+            "acpSessionId": "sess-99",
+            "acpProviderId": "acp-codex",
+            "acpCwd": "C:\\Users\\example\\repo",
+            "acpPermissionMode": "auto",
+            "acpAllowWeb": true
+        })
+        .to_string();
+
+        conn.execute(
+            "INSERT INTO history_entries
+             (id, created_at, task_kind, source_text, output_text, final_text,
+              final_text_confidence, final_text_source, smart_processing_applied,
+              learning_status, correction_kind, applied_rule_ids, smart_input,
+              instruction, app_name, process_name, provider_id, model_id,
+              status, error, duration_ms, audio_path, assistant_meta)
+             VALUES (?1, 1740000100, 'dictation', '明天开汇', '明天开汇。', '明天开会。',
+                     'confirmed', 'manual', 1, 'active', 'lexical', ?2,
+                     '{\"input\":\"sys+user\",\"output\":\"raw-out\"}',
+                     '', 'WeChat', 'WeChat.exe', 'bailian', 'paraformer-realtime-v2',
+                     'succeeded', NULL, 3200, 'history-audio/11111111-1111-4111-8111-111111111111.wav', NULL)",
+            params![dict_id, serde_json::json!([rule_active_id]).to_string()],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO history_entries
+             (id, created_at, task_kind, source_text, output_text, final_text,
+              smart_processing_applied, instruction, app_name, process_name,
+              provider_id, model_id, status, error, duration_ms, assistant_meta)
+             VALUES (?1, 1740000200, 'ask', '选中代码片段', '使用 CancellationToken 或 JoinHandle::abort。', NULL,
+                     1, '怎么取消任务？', 'Code', 'Code.exe',
+                     'llm-deepseek', 'deepseek-v4-pro', 'succeeded', NULL, 1800, ?2)",
+            params![ask_id, ask_meta],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO history_entries
+             (id, created_at, task_kind, source_text, output_text, final_text,
+              smart_processing_applied, instruction, app_name, process_name,
+              provider_id, model_id, status, error, duration_ms)
+             VALUES (?1, 1740000050, 'translateSpeech', 'hello world', '', NULL,
+                     0, '', '', 'Notepad.exe',
+                     'bailian', 'gummy-realtime-v1', 'failed', '网络超时', 950)",
+            params![fail_id],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO correction_samples
+             (id, entry_id, before_text, after_text, app_name, learning_status, created_at)
+             VALUES ('sample-1', ?1, '开汇', '开会', 'WeChat', 'active', 1740000105)",
+            params![dict_id],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO correction_rules
+             (id, pair_key, rule_key, before_text, after_text, app_name, scope, origin, status,
+              evidence_count, confirmed_count, negative_count, created_at, updated_at, last_used_at)
+             VALUES (?1, 'pk1', 'rk1', '开汇', '开会', 'WeChat', 'app', 'manual', 'active',
+                     4, 2, 0, 1740000105, 1740000105, 1740000150)",
+            params![rule_active_id],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO correction_rules
+             (id, pair_key, rule_key, before_text, after_text, app_name, scope, origin, status,
+              evidence_count, confirmed_count, negative_count, created_at, updated_at, last_used_at)
+             VALUES (?1, 'pk2', 'rk2', '克劳德', 'Claude', '', 'global', 'observed', 'candidate',
+                     1, 0, 0, 1740000120, 1740000120, NULL)",
+            params![rule_cand_id],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO usage_totals (id, successful_actions, output_chars, spoken_duration_ms, estimated_time_saved_ms)
+             VALUES (1, 42, 3600, 95000, 210000)",
+            [],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO preference_profiles
+             (id, scope, app_name, summary_text, profile_json, status, sample_count, generation_method, created_at, confirmed_at)
+             VALUES ('prof-1', 'global', '', '保留技术英文缩写，句末使用中文句号。', '{}', 'draft', 8, 'llm', 1740000300, NULL)",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn formal_v2_database_migrates_losslessly_idempotently_and_mirrors_for_mcp() {
+        let dir = std::env::temp_dir().join(format!("sayit-formal-hist-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        create_formal_v2_database(&dir);
+
+        let loaded = load_from(&dir);
+        assert!(loaded.writable);
+        assert!(dir.join(PRE_UPGRADE_BACKUP_FILE).is_file(), "迁移前必须生成原子备份");
+        assert_eq!(loaded.records.len(), 3);
+
+        // 1. 听写记录字段完整映射（含秒级时间戳、终稿拆分、音频文件名、智能输入与学习状态）
+        let dict = loaded
+            .records
+            .iter()
+            .find(|r| r.id == uuid::Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap())
+            .expect("dictation record migrated");
+        assert_eq!(dict.kind, "语音输入");
+        assert_eq!(dict.status, "已完成");
+        assert_eq!(dict.created_at, 1_740_000_100);
+        assert_eq!(dict.source, "明天开汇");
+        assert_eq!(dict.original, "明天开汇。");
+        assert_eq!(dict.text, "明天开会。");
+        assert_eq!(dict.app_name, "WeChat");
+        assert_eq!(dict.spoken_ms, 3200);
+        assert_eq!(dict.audio_file, "11111111-1111-4111-8111-111111111111.wav");
+        assert_eq!(dict.smart_input, "sys+user");
+        assert_eq!(dict.smart_output, "raw-out");
+        assert!(dict.smart_processing_applied);
+        assert_eq!(dict.final_text_confidence, "confirmed");
+        assert_eq!(dict.final_text_source, "manual");
+        assert_eq!(dict.correction_kind, "lexical");
+        assert_eq!(dict.applied_rule_ids.len(), 1);
+
+        // 2. 智能助手多轮记录去重末轮并保留 ACP 元数据
+        let ask = loaded
+            .records
+            .iter()
+            .find(|r| r.id == uuid::Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap())
+            .expect("assistant record migrated");
+        assert_eq!(ask.kind, "智能助手");
+        assert_eq!(ask.status, "已完成");
+        assert_eq!(ask.source, "怎么取消任务？");
+        assert_eq!(ask.text, "使用 CancellationToken 或 JoinHandle::abort。");
+        let parsed_meta: AssistantConversationMeta =
+            serde_json::from_str(&ask.assistant_meta).unwrap();
+        assert_eq!(parsed_meta.turns.len(), 1);
+        assert_eq!(parsed_meta.turns[0].question, "Rust 怎么做异步？");
+        assert_eq!(parsed_meta.acp_session_id.as_deref(), Some("sess-99"));
+        assert_eq!(parsed_meta.acp_allow_web, Some(true));
+
+        // 3. 失败记录保留 process_name 回退与错误文本
+        let fail = loaded
+            .records
+            .iter()
+            .find(|r| r.id == uuid::Uuid::parse_str("33333333-3333-4333-8333-333333333333").unwrap())
+            .expect("failed record migrated");
+        assert_eq!(fail.kind, "翻译输入");
+        assert_eq!(fail.status, "失败");
+        assert_eq!(fail.app_name, "Notepad.exe");
+        assert_eq!(fail.error, "网络超时");
+        assert_eq!(fail.source, "hello world");
+
+        // 4. 纠错规则、使用统计与表达偏好草稿
+        assert_eq!(loaded.learned.len(), 2);
+        let active_rule = loaded
+            .learned
+            .iter()
+            .find(|r| r.pairs == vec![("开汇".into(), "开会".into())])
+            .unwrap();
+        assert!(active_rule.active && !active_rule.candidate);
+        assert_eq!(active_rule.app_name, "WeChat");
+        assert_eq!(active_rule.evidence_count, 4);
+        assert_eq!(active_rule.confirmed_count, 2);
+        assert_eq!(active_rule.last_used_at, Some(1_740_000_150));
+        let cand_rule = loaded
+            .learned
+            .iter()
+            .find(|r| r.pairs == vec![("克劳德".into(), "Claude".into())])
+            .unwrap();
+        assert!(!cand_rule.active && cand_rule.candidate);
+        assert_eq!(cand_rule.scope, "global");
+
+        assert_eq!(
+            loaded.totals,
+            Some(UsageTotals {
+                actions: 42,
+                chars: 3600,
+                spoken_ms: 95_000,
+                saved_ms: 210_000,
+            })
+        );
+        assert_eq!(
+            loaded.expression_draft,
+            "保留技术英文缩写，句末使用中文句号。"
+        );
+
+        // 5. 冷重开 100% 幂等（无重复记录、统计不翻倍）
+        wal_checkpoint_truncate(&dir);
+        let reloaded = load_from(&dir);
+        assert_eq!(reloaded.records.len(), 3);
+        assert_eq!(reloaded.learned.len(), 2);
+        assert_eq!(reloaded.totals, loaded.totals);
+        assert_eq!(reloaded.expression_draft, loaded.expression_draft);
+
+        // 6. 原生后续写入双向同步至正式版 history_entries & usage_totals，供 sayit-mcp 直接查询
+        let mut new_rec = Record::new("语音输入", "已完成", "原生新增听写记录。".into());
+        new_rec.mark_persisted_loaded();
+        new_rec.created_at = 1_740_000_500;
+        new_rec.app_name = "Cursor".into();
+        new_rec.source = "原生新增听写记录".into();
+        new_rec.spoken_ms = 1500;
+        new_rec.smart_processing_applied = true;
+        new_rec.audio_file = format!("{}.wav", new_rec.id);
+        upsert_record(&dir, &new_rec).unwrap();
+
+        let next_totals = UsageTotals {
+            actions: 43,
+            chars: 3609,
+            spoken_ms: 96_500,
+            saved_ms: 212_000,
+        };
+        save_totals(&dir, next_totals).unwrap();
+        wal_checkpoint_truncate(&dir);
+
+        let verify_conn = Connection::open(db_path_in(&dir)).unwrap();
+        let mcp_rows: Vec<(i64, String, String, String, Option<String>, i64)> = {
+            let mut stmt = verify_conn
+                .prepare(
+                    "SELECT created_at, app_name, source_text, output_text, final_text, smart_processing_applied
+                     FROM history_entries
+                     WHERE status = 'succeeded' AND task_kind = 'dictation' AND created_at >= 1740000000
+                     ORDER BY created_at DESC",
+                )
+                .unwrap();
+            stmt.query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+        };
+        assert_eq!(mcp_rows.len(), 2);
+        assert_eq!(mcp_rows[0].0, 1_740_000_500);
+        assert_eq!(mcp_rows[0].1, "Cursor");
+        assert_eq!(mcp_rows[0].2, "原生新增听写记录");
+        assert_eq!(mcp_rows[0].3, "原生新增听写记录。");
+        assert_eq!(mcp_rows[0].5, 1);
+
+        let formal_audio: Option<String> = verify_conn
+            .query_row(
+                "SELECT audio_path FROM history_entries WHERE id = ?1",
+                params![new_rec.id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let expected_audio = format!("history-audio/{}.wav", new_rec.id);
+        assert_eq!(formal_audio.as_deref(), Some(expected_audio.as_str()));
+
+        let formal_actions: i64 = verify_conn
+            .query_row(
+                "SELECT successful_actions FROM usage_totals WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(formal_actions, 43);
+        drop(verify_conn);
+
+        // 删除后正式表同步移除
+        delete_record(&dir, new_rec.id).unwrap();
+        wal_checkpoint_truncate(&dir);
+        let check_del = Connection::open(db_path_in(&dir)).unwrap();
+        let count_after_del: i64 = check_del
+            .query_row(
+                "SELECT COUNT(*) FROM history_entries WHERE id = ?1",
+                params![new_rec.id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count_after_del, 0);
+        drop(check_del);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_notice_accepts_both_formal_message_and_native_notice_keys() {
+        let dir = std::env::temp_dir().join(format!("sayit-hist-notice-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        std::fs::write(
+            dir.join(RECOVERY_NOTICE_FILE),
+            serde_json::json!({ "message": "正式版历史库恢复提示", "createdAt": 1740000000 }).to_string(),
+        )
+        .unwrap();
+        let from_formal = load_from(&dir);
+        assert_eq!(
+            from_formal.recovery_notice.as_deref(),
+            Some("正式版历史库恢复提示")
+        );
+
+        std::fs::write(
+            dir.join(RECOVERY_NOTICE_FILE),
+            serde_json::json!({ "notice": "原生版历史库恢复提示" }).to_string(),
+        )
+        .unwrap();
+        let from_native = load_from(&dir);
+        assert_eq!(
+            from_native.recovery_notice.as_deref(),
+            Some("原生版历史库恢复提示")
+        );
+
+        dismiss_recovery_notice(&dir);
+        assert!(load_from(&dir).recovery_notice.is_none());
+
+        wal_checkpoint_truncate(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn sqlite_persists_more_than_100_records_and_recovers_corrupt_db() {
@@ -616,5 +2354,230 @@ mod tests {
         let alt_dir = dir.clone();
         wal_checkpoint_truncate(&alt_dir);
         std::fs::remove_dir_all(&dir).expect("truncate 释放缓存连接后目录应可直接删除");
+    }
+
+    #[test]
+    fn non_uuid_formal_id_preserves_fk_children_standalone_backup_and_skips_rejected_rules() {
+        let dir = std::env::temp_dir().join(format!("sayit-formal-nonuuid-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let seed_conn = Connection::open(db_path_in(&dir)).unwrap();
+        seed_conn
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 PRAGMA foreign_keys=ON;
+                 CREATE TABLE history_entries (
+                   id TEXT PRIMARY KEY,
+                   created_at INTEGER NOT NULL,
+                   task_kind TEXT NOT NULL,
+                   source_text TEXT NOT NULL,
+                   output_text TEXT NOT NULL,
+                   final_text TEXT,
+                   smart_processing_applied INTEGER NOT NULL DEFAULT 0,
+                   learning_status TEXT NOT NULL DEFAULT 'none',
+                   applied_rule_ids TEXT NOT NULL DEFAULT '[]',
+                   instruction TEXT NOT NULL DEFAULT '',
+                   app_name TEXT NOT NULL DEFAULT '',
+                   process_name TEXT NOT NULL DEFAULT '',
+                   provider_id TEXT NOT NULL DEFAULT '',
+                   model_id TEXT NOT NULL DEFAULT '',
+                   status TEXT NOT NULL,
+                   error TEXT,
+                   duration_ms INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE correction_samples (
+                   id TEXT PRIMARY KEY,
+                   entry_id TEXT NOT NULL,
+                   before_text TEXT NOT NULL,
+                   after_text TEXT NOT NULL,
+                   learning_status TEXT NOT NULL DEFAULT 'active',
+                   created_at INTEGER NOT NULL,
+                   FOREIGN KEY(entry_id) REFERENCES history_entries(id) ON DELETE CASCADE
+                 );
+                 CREATE TABLE correction_rules (
+                   id TEXT PRIMARY KEY,
+                   before_text TEXT NOT NULL,
+                   after_text TEXT NOT NULL,
+                   app_name TEXT NOT NULL DEFAULT '',
+                   scope TEXT NOT NULL DEFAULT 'app',
+                   origin TEXT NOT NULL DEFAULT 'observed',
+                   status TEXT NOT NULL DEFAULT 'candidate',
+                   evidence_count INTEGER NOT NULL DEFAULT 0,
+                   confirmed_count INTEGER NOT NULL DEFAULT 0,
+                   negative_count INTEGER NOT NULL DEFAULT 0,
+                   created_at INTEGER NOT NULL,
+                   last_used_at INTEGER
+                 );
+                 CREATE TABLE history_rule_applications (
+                   history_id TEXT NOT NULL,
+                   rule_id TEXT NOT NULL,
+                   before_text TEXT NOT NULL,
+                   after_text TEXT NOT NULL,
+                   created_at INTEGER NOT NULL,
+                   PRIMARY KEY(history_id, rule_id),
+                   FOREIGN KEY(history_id) REFERENCES history_entries(id) ON DELETE CASCADE,
+                   FOREIGN KEY(rule_id) REFERENCES correction_rules(id) ON DELETE CASCADE
+                 );",
+            )
+            .unwrap();
+        seed_conn
+            .execute(
+                "INSERT INTO history_entries
+                 (id, created_at, task_kind, source_text, output_text, final_text,
+                  smart_processing_applied, learning_status, app_name, status, duration_ms)
+                 VALUES ('legacy-rec-001', 1740001000, 'dictation', '明天开汇', '明天开汇。', '明天开会。',
+                         1, 'active', 'WeChat', 'succeeded', 2100)",
+                [],
+            )
+            .unwrap();
+        seed_conn
+            .execute(
+                "INSERT INTO correction_samples (id, entry_id, before_text, after_text, learning_status, created_at)
+                 VALUES ('smp-1', 'legacy-rec-001', '开汇', '开会', 'active', 1740001005)",
+                [],
+            )
+            .unwrap();
+        seed_conn
+            .execute(
+                "INSERT INTO correction_rules
+                 (id, before_text, after_text, app_name, scope, origin, status, evidence_count, confirmed_count, negative_count, created_at, last_used_at)
+                 VALUES ('rule-active', '开汇', '开会', 'WeChat', 'app', 'manual', 'active', 3, 2, 0, 1740001005, 1740001010)",
+                [],
+            )
+            .unwrap();
+        seed_conn
+            .execute(
+                "INSERT INTO correction_rules
+                 (id, before_text, after_text, app_name, scope, origin, status, evidence_count, confirmed_count, negative_count, created_at, last_used_at)
+                 VALUES ('rule-rejected', '旧错词', '绝不复活', 'WeChat', 'app', 'observed', 'rejected', 1, 0, 2, 1740001006, NULL)",
+                [],
+            )
+            .unwrap();
+        seed_conn
+            .execute(
+                "INSERT INTO history_rule_applications (history_id, rule_id, before_text, after_text, created_at)
+                 VALUES ('legacy-rec-001', 'rule-active', '开汇', '开会', 1740001008)",
+                [],
+            )
+            .unwrap();
+
+        // 保持 seed_conn 空闲打开，使 WAL 页尚未自动 checkpoint 回主库，验证在线备份自包含。
+        let mut loaded = load_from(&dir);
+        drop(seed_conn);
+
+        assert!(loaded.writable);
+        assert!(loaded.recovery_notice.is_none());
+        assert_eq!(loaded.records.len(), 1);
+        let derived_id = parse_or_derive_uuid("legacy-rec-001");
+        assert_eq!(loaded.records[0].id, derived_id);
+
+        // rejected 规则必须跳过，不能复活
+        assert_eq!(loaded.learned.len(), 1);
+        assert_eq!(loaded.learned[0].pairs, vec![("开汇".into(), "开会".into())]);
+
+        // 将 `.pre-native-upgrade.bak` 单独复制到无 `-wal`/`-shm` 的空目录打开，验证在线备份独立完整
+        let bak_src = dir.join(PRE_UPGRADE_BACKUP_FILE);
+        assert!(bak_src.is_file());
+        let isolated_bak_dir =
+            std::env::temp_dir().join(format!("sayit-bak-verify-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&isolated_bak_dir).unwrap();
+        let standalone_bak = isolated_bak_dir.join("standalone.sqlite3");
+        std::fs::copy(&bak_src, &standalone_bak).unwrap();
+        let bak_conn = Connection::open(&standalone_bak).unwrap();
+        let bak_text: String = bak_conn
+            .query_row(
+                "SELECT output_text FROM history_entries WHERE id = 'legacy-rec-001'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(bak_text, "明天开汇。");
+        drop(bak_conn);
+        let _ = std::fs::remove_dir_all(&isolated_bak_dir);
+
+        // 全量保存时按映射原位更新 legacy-rec-001，不产生重复行也不触发 FK 级联清空子表
+        loaded.records[0].text = "明天开会（已修订）。".into();
+        save_all_records(&dir, &loaded.records).unwrap();
+        wal_checkpoint_truncate(&dir);
+
+        let check_conn = Connection::open(db_path_in(&dir)).unwrap();
+        let formal_count: i64 = check_conn
+            .query_row("SELECT COUNT(*) FROM history_entries", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(formal_count, 1, "不得为非 UUID 历史生成重复记录");
+        let (formal_id, formal_final): (String, Option<String>) = check_conn
+            .query_row(
+                "SELECT id, final_text FROM history_entries LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(formal_id, "legacy-rec-001");
+        assert_eq!(formal_final.as_deref(), Some("明天开会（已修订）。"));
+        let sample_count: i64 = check_conn
+            .query_row(
+                "SELECT COUNT(*) FROM correction_samples WHERE entry_id = 'legacy-rec-001'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(sample_count, 1, "correction_samples 子行不得因外键级联丢失");
+        let app_count: i64 = check_conn
+            .query_row(
+                "SELECT COUNT(*) FROM history_rule_applications WHERE history_id = 'legacy-rec-001'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(app_count, 1, "history_rule_applications 子行不得因外键级联丢失");
+        drop(check_conn);
+
+        // 删除原生记录时按映射同步删除正式表中的 legacy-rec-001 及映射项，避免 MCP 泄漏已删历史
+        delete_record(&dir, derived_id).unwrap();
+        wal_checkpoint_truncate(&dir);
+        let check_del = Connection::open(db_path_in(&dir)).unwrap();
+        let remaining_formal: i64 = check_del
+            .query_row(
+                "SELECT COUNT(*) FROM history_entries WHERE id = 'legacy-rec-001'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_formal, 0);
+        let remaining_map: i64 = check_del
+            .query_row("SELECT COUNT(*) FROM nsh_formal_id_map", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining_map, 0);
+        drop(check_del);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_corrupt_backup_failure_aborts_migration_and_surfaces_readonly_notice() {
+        let dir = std::env::temp_dir().join(format!("sayit-bak-fail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        create_formal_v2_database(&dir);
+        // 在备份路径占位目录，模拟非损坏型备份失败
+        std::fs::create_dir(dir.join(PRE_UPGRADE_BACKUP_FILE)).unwrap();
+
+        let loaded = load_from(&dir);
+        assert!(!loaded.writable, "备份失败时必须降级为只读保护");
+        assert!(
+            loaded
+                .recovery_notice
+                .as_deref()
+                .is_some_and(|msg| msg.contains("只读保护")),
+            "非损坏失败不得静默吞错：{:?}",
+            loaded.recovery_notice
+        );
+
+        // 确认未继续执行迁移、未写入 formal_v2_migrated 标记
+        let conn = Connection::open(db_path_in(&dir)).unwrap();
+        assert!(!is_formal_v2_migrated(&conn).unwrap());
+        drop(conn);
+
+        wal_checkpoint_truncate(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

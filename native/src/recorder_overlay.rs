@@ -27,7 +27,7 @@ pub(crate) fn take_stopped_from_overlay() -> bool {
 pub(crate) struct RecorderWindow;
 impl OverlaySpec for RecorderWindow {
     const NAME: &'static str = "sayit-nsh-recorder";
-    const TITLE: &'static str = "说吧！会议录制 · 测试版";
+    const TITLE: &'static str = crate::identity::TITLE_RECORDER;
     const PLACEMENT: Placement = Placement::Screen;
     const CLICK_THROUGH: bool = false;
     type Command = Command;

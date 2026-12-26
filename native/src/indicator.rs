@@ -51,7 +51,7 @@ fn mark_hidden_for_inject(controls: &mut Option<Controls>) -> bool {
 pub(crate) struct Capsule;
 impl OverlaySpec for Capsule {
     const NAME: &'static str = "sayit-nsh-indicator";
-    const TITLE: &'static str = "说吧！语音输入 · 测试版";
+    const TITLE: &'static str = crate::identity::TITLE_INDICATOR;
     const PLACEMENT: Placement = Placement::FollowFocus;
     const CLICK_THROUGH: bool = true;
     type Command = Command;
