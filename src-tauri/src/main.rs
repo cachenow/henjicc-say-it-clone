@@ -3,6 +3,7 @@
 mod active_app_context;
 mod application;
 mod asr_input;
+pub(crate) mod async_rt;
 mod audio_dsp;
 mod audio_prep;
 mod audio_storage;

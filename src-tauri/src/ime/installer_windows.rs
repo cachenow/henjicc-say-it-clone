@@ -59,38 +59,38 @@ const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct WindowsImeManifest {
-    pub(crate) components: WindowsImeComponents,
+pub struct WindowsImeManifest {
+    pub components: WindowsImeComponents,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct WindowsImeComponents {
-    pub(crate) tsf_shell: TsfShellManifest,
+pub struct WindowsImeComponents {
+    pub tsf_shell: TsfShellManifest,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct TsfShellManifest {
-    pub(crate) status: String,
-    pub(crate) version: Option<String>,
+pub struct TsfShellManifest {
+    pub status: String,
+    pub version: Option<String>,
     #[allow(dead_code)]
-    pub(crate) source_repo: String,
+    pub source_repo: String,
     #[allow(dead_code)]
-    pub(crate) source_commit: Option<String>,
+    pub source_commit: Option<String>,
     #[serde(default)]
-    pub(crate) files: Vec<TsfShellFile>,
+    pub files: Vec<TsfShellFile>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct TsfShellFile {
+pub struct TsfShellFile {
     #[allow(dead_code)]
-    pub(crate) arch: String,
-    pub(crate) filename: String,
-    pub(crate) url: String,
-    pub(crate) sha256: String,
-    pub(crate) size: u64,
+    pub arch: String,
+    pub filename: String,
+    pub url: String,
+    pub sha256: String,
+    pub size: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,7 +113,7 @@ pub(crate) fn path_touches_production_dir(path: &Path) -> bool {
 }
 
 /// NSH 工作进程调用任何 TSF 系统级操作（注册、卸载、启动管道服务）前的统一硬拦截入口。
-pub(crate) fn ensure_nsh_ime_isolated(
+pub fn ensure_nsh_ime_isolated(
     product_id: &str,
     data_root: Option<&Path>,
 ) -> Result<(), String> {
@@ -137,13 +137,13 @@ pub(crate) fn ensure_nsh_ime_isolated(
     Ok(())
 }
 
-pub(crate) fn load_windows_ime_manifest() -> Result<WindowsImeManifest, String> {
+pub fn load_windows_ime_manifest() -> Result<WindowsImeManifest, String> {
     serde_json::from_str(EMBEDDED_MANIFEST_JSON)
         .map_err(|e| format!("解析 ime-packs/windows-ime.json 失败：{e}"))
 }
 
 /// 通过 Win32 Known Folder API 获取受信任的系统 ProgramData 路径，不依赖可被篡改的环境变量。
-pub(crate) fn install_dir() -> Result<PathBuf, String> {
+pub fn install_dir() -> Result<PathBuf, String> {
     unsafe {
         let raw = SHGetKnownFolderPath(&FOLDERID_ProgramData, KF_FLAG_DEFAULT, None)
             .map_err(|e| format!("查询系统 ProgramData 目录失败：{e}"))?;
@@ -155,7 +155,7 @@ pub(crate) fn install_dir() -> Result<PathBuf, String> {
     }
 }
 
-pub(crate) fn is_tsf_registered() -> bool {
+pub fn is_tsf_registered() -> bool {
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let clsid_key = format!(r"SOFTWARE\Classes\CLSID\{SAYIT_TSF_CLSID}\InprocServer32");
     let tip_key = format!(r"SOFTWARE\Microsoft\CTF\TIP\{SAYIT_TSF_CLSID}");
@@ -233,7 +233,7 @@ where
 }
 
 /// 在 main() 最顶部调用：若进程以提权辅助子命令启动，则静默执行并直接退出进程。
-pub(crate) fn handle_cli_subcommand_if_present() -> Option<i32> {
+pub fn handle_cli_subcommand_if_present() -> Option<i32> {
     match parse_cli_action(std::env::args()) {
         Ok(Some(ImeCliAction::Register { source_dir })) => {
             match execute_elevated_register(&source_dir) {
@@ -288,6 +288,7 @@ fn expected_tsf_sha256(manifest: &WindowsImeManifest, filename: &str) -> Result<
         .ok_or_else(|| format!("内置清单缺少 {filename} 的有效 SHA256"))
 }
 
+#[cfg(not(sayit_sdk_host))]
 pub(crate) async fn ensure_tsf_dlls_cached<F>(
     app: &tauri::AppHandle,
     on_progress: F,
@@ -300,7 +301,7 @@ where
     ensure_tsf_dlls_cached_in(&root, on_progress).await
 }
 
-pub(crate) async fn ensure_tsf_dlls_cached_in<F>(
+pub async fn ensure_tsf_dlls_cached_in<F>(
     data_root: &Path,
     mut on_progress: F,
 ) -> Result<PathBuf, String>
@@ -457,7 +458,7 @@ where
     Ok(cache_dir)
 }
 
-pub(crate) fn invoke_elevated_register(source_dir: &Path) -> Result<(), String> {
+pub fn invoke_elevated_register(source_dir: &Path) -> Result<(), String> {
     let dir_str = source_dir.as_os_str().to_string_lossy();
     let params = format!(
         "{CLI_ARG_REGISTER} {CLI_ARG_SOURCE_DIR} {}",
@@ -466,7 +467,7 @@ pub(crate) fn invoke_elevated_register(source_dir: &Path) -> Result<(), String> 
     run_self_elevated(&params)
 }
 
-pub(crate) fn invoke_elevated_unregister() -> Result<(), String> {
+pub fn invoke_elevated_unregister() -> Result<(), String> {
     run_self_elevated(CLI_ARG_UNREGISTER)
 }
 

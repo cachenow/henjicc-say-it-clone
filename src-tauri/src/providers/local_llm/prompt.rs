@@ -10,40 +10,40 @@ pub(crate) const V12_TRANSCRIPT_TAIL: &str =
 pub(crate) const MAX_HOTWORDS: usize = 48;
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct PolishInput {
+pub struct PolishInput {
     /// 训练时用的场景标签，见 `scene_tag`。
-    pub(crate) scene: &'static str,
+    pub scene: &'static str,
     /// 整理程度的标记：`light`、`high`；中档为空，提示词里不出现这一行。
-    pub(crate) level: &'static str,
+    pub level: &'static str,
     /// 用户的热词，用来还原被听错的词。
-    pub(crate) hotwords: Vec<String>,
+    pub hotwords: Vec<String>,
     /// 用户在「热词与上下文」里写的全局上下文，没有时为空。
-    pub(crate) note: String,
+    pub note: String,
     /// 听写时屏幕上的文字，没有时为空。模型只拿它辨认专有名词的写法。
-    pub(crate) screen: String,
+    pub screen: String,
     /// 模型包支持意图标签时才有，见 `IntentInput`。
-    pub(crate) intent: Option<IntentInput>,
-    pub(crate) text: String,
+    pub intent: Option<IntentInput>,
+    pub text: String,
 }
 
 /// 意图分发要的三项输入（`docs/task/本地模型多任务微调/01-训练数据规范.md`），按下快捷键时就确定。
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct IntentInput {
+pub struct IntentInput {
     /// 焦点是不是输入框；不是时提示词里写 `<editable>no</editable>`。
-    pub(crate) editable: bool,
+    pub editable: bool,
     /// 选中的文字，没有时为空。
-    pub(crate) selection: String,
+    pub selection: String,
     /// 中文内容默认译成的语言，用训练时的中文名（英文、日文……）。
-    pub(crate) target_lang: &'static str,
+    pub target_lang: &'static str,
     /// 给出时把这个标签接在提示词末尾，模型从标签之后续写，不再自己判断意图。
     /// 没开自动识别意图时固定为听写；快捷键已经指定了要做什么时为对应的意图。
-    pub(crate) forced: Option<Intent>,
+    pub forced: Option<Intent>,
 }
 
 /// 模型在输出开头给出的意图标签。不支持意图的模型包一律是听写。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) enum Intent {
+pub enum Intent {
     Dictate,
     Edit,
     Translate,
@@ -60,7 +60,7 @@ pub(crate) const INTENT_TAGS: [(Intent, &str); 5] = [
 ];
 
 impl Intent {
-    pub(crate) fn tag(self) -> &'static str {
+    pub fn tag(self) -> &'static str {
         INTENT_TAGS
             .iter()
             .find(|(intent, _)| *intent == self)
@@ -71,9 +71,9 @@ impl Intent {
 
 /// 一次整理的结果。`text` 已去掉标签；只给出标签、要交云端执行时为空。
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Polished {
-    pub(crate) intent: Intent,
-    pub(crate) text: String,
+pub struct Polished {
+    pub intent: Intent,
+    pub text: String,
 }
 
 /// 把客户端常用语言代码映射到 v12 训练时的中文语言名；未知值保持原样。

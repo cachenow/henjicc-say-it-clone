@@ -332,6 +332,7 @@ fn default_host_api_version() -> u32 {
     PLUGIN_HOST_API_VERSION
 }
 
+#[cfg(not(sayit_sdk_host))]
 pub fn plugins_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     crate::application::data_root::data_subdir(app, "plugins")
 }
@@ -341,6 +342,7 @@ pub fn plugins_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 /// 同一个数据根下，所以 `rename` 到 `plugins/` 仍是同卷移动。放在外面是因为
 /// `plugins/` 会被 `load_registry_from_with_trust` 当作已安装插件扫描——暂存目录
 /// 里有完整的 manifest.json，一旦残留就会被当成已安装插件加载。
+#[cfg(not(sayit_sdk_host))]
 pub fn plugin_staging_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     crate::application::data_root::data_subdir(app, "plugin-staging")
 }
@@ -354,6 +356,7 @@ fn is_staging_dir_name(name: &std::ffi::OsStr) -> bool {
 ///
 /// 进程被杀、断电或 Windows 下"文件被占用"都会让清理失败，残骸会一直占着磁盘；
 /// 旧版本还会把它们建在 `plugins/` 内部，所以这里两个位置都扫。
+#[cfg(not(sayit_sdk_host))]
 pub fn cleanup_plugin_staging(app: &tauri::AppHandle) -> Result<(), String> {
     let mut failures = Vec::new();
     let mut sweep = |root: PathBuf, only_dot_prefixed: bool| {
@@ -385,6 +388,7 @@ pub fn cleanup_plugin_staging(app: &tauri::AppHandle) -> Result<(), String> {
     }
 }
 
+#[cfg(not(sayit_sdk_host))]
 pub fn load_registry(app: &tauri::AppHandle) -> Result<PluginRegistry, String> {
     super::model_download::remember_hashes_in(crate::application::data_root::data_file(
         app,
@@ -439,6 +443,7 @@ pub struct LoadedPluginEntry {
     loaded: Result<InstalledPlugin, String>,
 }
 
+#[cfg(not(sayit_sdk_host))]
 pub fn load_single_installed_plugin(
     app: &tauri::AppHandle,
     plugin_id: &str,

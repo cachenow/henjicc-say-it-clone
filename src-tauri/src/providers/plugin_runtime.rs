@@ -4,7 +4,7 @@ use std::future::Future;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -202,7 +202,7 @@ pub(super) fn is_lan_permitted_url(spec: &PluginRuntimeSpec, url: &Url) -> bool 
 }
 
 fn system_proxy_intercepts(url: &Url) -> bool {
-    let Ok(uri) = url.as_str().parse::<axum::http::Uri>() else {
+    let Ok(uri) = url.as_str().parse::<http::Uri>() else {
         return false;
     };
     hyper_util::client::proxy::matcher::Matcher::from_system()
@@ -262,7 +262,7 @@ where
     F: Future<Output = Result<T, String>> + Send + 'static,
 {
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-    tauri::async_runtime::spawn(async move {
+    crate::async_rt::spawn(async move {
         let _ = sender.send(future.await);
     });
     receiver
@@ -1400,7 +1400,7 @@ impl HostState {
         let task_stopped = stopped.clone();
         let event_id = timer_id.clone();
         let events = self.ws_events_tx.clone();
-        tauri::async_runtime::spawn(async move {
+        crate::async_rt::spawn(async move {
             tokio::time::sleep(Duration::from_millis(millis)).await;
             if !task_stopped.swap(true, Ordering::AcqRel) {
                 let _ = events.send(json!({"type":"timerFired","timerId":event_id}));
@@ -1469,7 +1469,7 @@ impl HostState {
         let event_id = id.clone();
         let cancelled = self.cancelled.clone();
         let deadline = self.deadline.clone();
-        tauri::async_runtime::spawn(async move {
+        crate::async_rt::spawn(async move {
             let ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
                 .max_message_size(Some(MAX_WS_MESSAGE_BYTES))
                 .max_frame_size(Some(MAX_WS_FRAME_BYTES));
@@ -1963,17 +1963,39 @@ impl JsProviderRuntime {
             ctx.globals()
                 .set("__sayitHostReadMediaChunk", read_media_chunk)
                 .map_err(js_error)?;
-            ctx.eval::<(), _>(QUICKJS_RUNTIME_BOOTSTRAP)
-                .map_err(js_error)?;
+            eval_cached_script(
+                &ctx,
+                &BC_QUICKJS_RUNTIME_BOOTSTRAP,
+                "quickjs-runtime-bootstrap.js",
+                QUICKJS_RUNTIME_BOOTSTRAP,
+            )?;
             if load_ai_sdk {
-                ctx.eval::<(), _>(AI_SDK_CAPABILITIES_BUNDLE)
-                    .map_err(js_error)?;
-                ctx.eval::<(), _>(AI_SDK_LLM_BUNDLE).map_err(js_error)?;
-                ctx.eval::<(), _>(AI_SDK_LLM_MODULES_BUNDLE)
-                    .map_err(js_error)?;
-                ctx.eval::<(), _>(AI_SDK_BOOTSTRAP).map_err(js_error)?;
+                eval_cached_script(
+                    &ctx,
+                    &BC_AI_SDK_CAPABILITIES_BUNDLE,
+                    "ai-sdk-capabilities.js",
+                    AI_SDK_CAPABILITIES_BUNDLE,
+                )?;
+                eval_cached_script(
+                    &ctx,
+                    &BC_AI_SDK_LLM_BUNDLE,
+                    "ai-sdk-llm.js",
+                    AI_SDK_LLM_BUNDLE,
+                )?;
+                eval_cached_script(
+                    &ctx,
+                    &BC_AI_SDK_LLM_MODULES_BUNDLE,
+                    "ai-sdk-llm-modules.js",
+                    AI_SDK_LLM_MODULES_BUNDLE,
+                )?;
+                eval_cached_script(
+                    &ctx,
+                    &BC_AI_SDK_BOOTSTRAP,
+                    "ai-sdk-bootstrap.js",
+                    AI_SDK_BOOTSTRAP,
+                )?;
             }
-            ctx.eval::<(), _>(HOST_BOOTSTRAP).map_err(js_error)?;
+            eval_cached_script(&ctx, &BC_HOST_BOOTSTRAP, "host-bootstrap.js", HOST_BOOTSTRAP)?;
             let (entry_name, source) = if spec.trust == "builtin"
                 && spec.entrypoint
                     == Path::new(super::sdk_runtime::online::BUILTIN_ENTRYPOINT)
@@ -2574,7 +2596,8 @@ fn parse_allowed_url(spec: &PluginRuntimeSpec, raw: &str, schemes: &[&str]) -> R
     }
     if local_permitted {
         if let Some(port) = url.port_or_known_default() {
-            if RESERVED_LOCAL_PORTS.contains(&port) || crate::obs_overlay::is_obs_overlay_port(port)
+            if RESERVED_LOCAL_PORTS.contains(&port)
+                || crate::obs_overlay::is_obs_overlay_port(port)
             {
                 return Err(format!("不允许插件访问应用保留端口：{port}"));
             }
@@ -3029,6 +3052,92 @@ fn pump_promise<'js, T: rquickjs::FromJs<'js>>(
             })?;
         }
     }
+}
+
+/// 静态启动脚本与 SDK bundle 的进程级 QuickJS 字节码缓存：避免每次新建运行时都重新词法/语法解析
+/// 数百 KB 的内置脚本，同时每次执行仍在独立 Context 内完成，保持完全隔离。
+static BC_QUICKJS_RUNTIME_BOOTSTRAP: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+static BC_AI_SDK_CAPABILITIES_BUNDLE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+static BC_AI_SDK_LLM_BUNDLE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+static BC_AI_SDK_LLM_MODULES_BUNDLE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+static BC_AI_SDK_BOOTSTRAP: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+static BC_HOST_BOOTSTRAP: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+
+/// 在独立的无中断 QuickJS 运行时内把全局严格模式脚本预编译为字节码。
+/// 独立运行时确保预编译不会受到首个调用方超时或取消标志的影响。
+fn compile_script_bytecode(name: &str, source: &str) -> Option<Vec<u8>> {
+    let rt = Runtime::new().ok()?;
+    rt.set_memory_limit(MAX_MEMORY_BYTES);
+    rt.set_max_stack_size(MAX_STACK_BYTES);
+    let ctx = Context::full(&rt).ok()?;
+    let c_src = std::ffi::CString::new(source).ok()?;
+    let c_name = std::ffi::CString::new(name).ok()?;
+    ctx.with(|ctx| unsafe {
+        let raw_ctx = ctx.as_raw().as_ptr();
+        let flags = (rquickjs::qjs::JS_EVAL_TYPE_GLOBAL
+            | rquickjs::qjs::JS_EVAL_FLAG_STRICT
+            | rquickjs::qjs::JS_EVAL_FLAG_COMPILE_ONLY) as i32;
+        let compiled = rquickjs::qjs::JS_Eval(
+            raw_ctx,
+            c_src.as_ptr(),
+            source.len() as _,
+            c_name.as_ptr(),
+            flags,
+        );
+        if rquickjs::qjs::JS_IsException(compiled) {
+            let _ = ctx.catch();
+            return None;
+        }
+        let mut size = std::mem::MaybeUninit::uninit();
+        let buf = rquickjs::qjs::JS_WriteObject(
+            raw_ctx,
+            size.as_mut_ptr(),
+            compiled,
+            rquickjs::qjs::JS_WRITE_OBJ_BYTECODE as i32,
+        );
+        rquickjs::qjs::JS_FreeValue(raw_ctx, compiled);
+        if buf.is_null() {
+            let _ = ctx.catch();
+            return None;
+        }
+        let len = size.assume_init() as usize;
+        let bytes = std::slice::from_raw_parts(buf, len).to_vec();
+        rquickjs::qjs::js_free(raw_ctx, buf.cast());
+        Some(bytes)
+    })
+}
+
+fn eval_cached_script(
+    ctx: &Ctx<'_>,
+    cache: &OnceLock<Option<Vec<u8>>>,
+    name: &str,
+    source: &str,
+) -> Result<(), String> {
+    let bytecode = cache.get_or_init(|| compile_script_bytecode(name, source));
+    let Some(bytes) = bytecode.as_deref() else {
+        return ctx
+            .eval::<(), _>(source)
+            .map_err(|error| js_error_with_context(ctx, error));
+    };
+    unsafe {
+        let raw_ctx = ctx.as_raw().as_ptr();
+        let obj = rquickjs::qjs::JS_ReadObject(
+            raw_ctx,
+            bytes.as_ptr(),
+            bytes.len() as _,
+            rquickjs::qjs::JS_READ_OBJ_BYTECODE as i32,
+        );
+        if rquickjs::qjs::JS_IsException(obj) {
+            return Err(js_error_with_context(ctx, JsError::Exception));
+        }
+        // JS_EvalFunction 始终接管并释放 obj 的引用计数（含异常路径）。
+        let res = rquickjs::qjs::JS_EvalFunction(raw_ctx, obj);
+        if rquickjs::qjs::JS_IsException(res) {
+            return Err(js_error_with_context(ctx, JsError::Exception));
+        }
+        rquickjs::qjs::JS_FreeValue(raw_ctx, res);
+    }
+    Ok(())
 }
 
 const HOST_BOOTSTRAP: &str = r#"
@@ -4184,7 +4293,7 @@ mod tests {
         let data_dir = spec.data_dir.clone();
         let flag = Arc::new(CancellationFlag::default());
         let worker_flag = flag.clone();
-        tauri::async_runtime::block_on(async {
+        crate::async_rt::block_on(async {
             let (started, ready) = tokio::sync::oneshot::channel();
             let mut started = Some(started);
             let worker = tokio::spawn(async move {
@@ -4214,7 +4323,7 @@ mod tests {
     fn completed_invoke_preserves_callers_uncancelled_flag() {
         let (root, spec, profile) = fixture("export default () => ({ invoke() { return {text:'done'}; } });", None);
         let flag = Arc::new(CancellationFlag::default());
-        let result = tauri::async_runtime::block_on(invoke_cancellable(&spec, &profile, "test", json!({}), Duration::from_secs(2), Some(flag.clone()), |_| {})).unwrap();
+        let result = crate::async_rt::block_on(invoke_cancellable(&spec, &profile, "test", json!({}), Duration::from_secs(2), Some(flag.clone()), |_| {})).unwrap();
         assert_eq!(result["text"], "done");
         assert!(!flag.load(Ordering::Acquire));
         std::fs::remove_dir_all(root).unwrap();
@@ -4516,6 +4625,22 @@ export default function createProvider(host) {
 
         drop(runtime);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cached_bytecode_eval_compiles_once_and_runs_cleanly_across_runtimes() {
+        let cache: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+        let source = "globalThis.__bcTestValue = (globalThis.__bcTestValue || 0) + 41 + 1;";
+        for _ in 0..3 {
+            let rt = Runtime::new().unwrap();
+            let ctx = Context::full(&rt).unwrap();
+            ctx.with(|ctx| {
+                eval_cached_script(&ctx, &cache, "bc-test.js", source).unwrap();
+                let val: i32 = ctx.globals().get("__bcTestValue").unwrap();
+                assert_eq!(val, 42);
+            });
+        }
+        assert!(cache.get().and_then(|v| v.as_ref()).is_some_and(|b| !b.is_empty()));
     }
 
     #[test]

@@ -5,16 +5,16 @@ use crate::nsh_wire::{Connector, Inspection, PackageResult, Packages};
 use crate::providers::{model_download, plugin};
 use std::fs;
 
-pub(crate) fn run(op: Packages) -> Result<PackageResult, String> {
+pub fn run(op: Packages) -> Result<PackageResult, String> {
     run_with_progress(op, None)
 }
 
-pub(crate) fn run_with_progress(
+pub fn run_with_progress(
     op: Packages,
     on_progress: Option<&mut dyn FnMut(u8, String)>,
 ) -> Result<PackageResult, String> {
     if matches!(op, Packages::Catalog) {
-        let catalog = tauri::async_runtime::block_on(async {
+        let catalog = crate::async_rt::block_on(async {
             official_models::fetch_plugin_catalog(&model_download::https_client()?).await
         })?;
         return Ok(PackageResult::Catalog(
@@ -36,7 +36,7 @@ pub(crate) fn run_with_progress(
     }
     if let Packages::OfficialModelManifest { id, version } = op {
         let (pack, bytes) =
-            tauri::async_runtime::block_on(official_models::download_official_model_pack(&id))?;
+            crate::async_rt::block_on(official_models::download_official_model_pack(&id))?;
         if pack.version != version {
             return Err("官方模型目录已更新，请重新扫描".into());
         }
@@ -49,12 +49,12 @@ pub(crate) fn run_with_progress(
             let archive = stage.join("official-model.sayit");
             let dir = stage.join("payload");
             fs::write(&archive, &bytes).map_err(|e| e.to_string())?;
-            let extracted = extract_archive_capped(
+            let extracted = extract_archive_capped_core(
                 &archive,
                 &dir,
-                None,
                 MAX_PREVIEW_UNCOMPRESSED_BYTES,
                 true,
+                None,
             )?;
             if extracted.skipped_large_files {
                 return Err("模型清单包体积超限".into());
@@ -158,7 +158,22 @@ fn validate_custom_beta_root(candidate: &Path) -> Option<PathBuf> {
     Some(canon)
 }
 
-fn home() -> Result<PathBuf, String> {
+static CUSTOM_HOME: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+/// 允许独立 SDK 宿主显式注入隔离的连接器根目录（如 `<nsh_data_root>/connectors`），
+/// 传 `None` 恢复按 NSH 测试版默认路径解析。
+pub fn set_custom_home(path: Option<PathBuf>) {
+    if let Ok(mut guard) = CUSTOM_HOME.write() {
+        *guard = path;
+    }
+}
+
+pub fn home() -> Result<PathBuf, String> {
+    if let Ok(guard) = CUSTOM_HOME.read() {
+        if let Some(custom) = guard.as_ref() {
+            return Ok(custom.clone());
+        }
+    }
     // 与 NSH 桌面端的 support_dir 及迁移后的自定义数据根目录保持一致，绝不触碰正式版目录。
     #[cfg(windows)]
     let base = std::env::var_os("APPDATA").map(PathBuf::from);
@@ -339,14 +354,14 @@ fn fingerprint(dir: &Path) -> Result<String, String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
-pub(crate) struct Active {
+pub struct Active {
     pub profile: crate::providers::ProviderProfile,
     pub spec: plugin::PluginRuntimeSpec,
     pub model: crate::providers::registry::ModelInfo,
     _lock: fs::File,
 }
 
-pub(crate) struct ActiveLlm {
+pub struct ActiveLlm {
     pub profile: crate::providers::ProviderProfile,
     pub spec: plugin::PluginRuntimeSpec,
     pub capability: crate::providers::plugin_capability::PluginCapabilityManifest,
@@ -354,20 +369,20 @@ pub(crate) struct ActiveLlm {
     _lock: fs::File,
 }
 
-pub(crate) fn open(id: &str, digest: &str, provider: &str, model: &str) -> Result<Active, String> {
+pub fn open(id: &str, digest: &str, provider: &str, model: &str) -> Result<Active, String> {
     let root = home()?;
     let lock = lock_file(&root)?;
     fs2::FileExt::try_lock_shared(&lock).map_err(|_| "插件正在更新，请稍后重试")?;
     resolve(&root, lock, id, digest, provider, model)
 }
 
-pub(crate) struct ActiveCustomization {
+pub struct ActiveCustomization {
     pub profile: crate::providers::ProviderProfile,
     pub spec: plugin::PluginRuntimeSpec,
     _lock: fs::File,
 }
 
-pub(crate) fn open_customization(
+pub fn open_customization(
     id: &str,
     digest: &str,
     provider: &str,
@@ -390,7 +405,7 @@ pub(crate) fn open_customization(
     })
 }
 
-pub(crate) fn open_llm(
+pub fn open_llm(
     id: &str,
     digest: &str,
     provider: &str,
@@ -517,7 +532,7 @@ fn execute(
         }
         Packages::Official { id, version } => {
             let (plugin, bytes) =
-                tauri::async_runtime::block_on(official_models::download_official_plugin(&id))?;
+                crate::async_rt::block_on(official_models::download_official_plugin(&id))?;
             if plugin.version != version {
                 return Err("官方目录已更新，请重新扫描".into());
             }
@@ -676,7 +691,7 @@ fn remove_dir_with_retry(path: &Path) -> std::io::Result<()> {
     Err(last_err.unwrap_or_else(|| std::io::Error::other("删除目录失败")))
 }
 
-pub(crate) fn open_browser_login(
+pub fn open_browser_login(
     id: &str,
     digest: &str,
     provider: &str,
@@ -811,7 +826,7 @@ fn run_action(
             Err("请通过插件登录窗口通道执行此操作".into())
         }
         other => {
-            tauri::async_runtime::block_on(crate::providers::plugin_runtime::invoke(
+            crate::async_rt::block_on(crate::providers::plugin_runtime::invoke(
                 &spec,
                 &profile,
                 "action",
@@ -1065,12 +1080,12 @@ fn prepare_from_path(
         let dir = stage.join("payload");
         let is_preview = matches!(approval, Approval::Preview);
         let extracted = if is_preview {
-            extract_archive_capped(
+            extract_archive_capped_core(
                 source_path,
                 &dir,
-                None,
                 MAX_PREVIEW_UNCOMPRESSED_BYTES,
                 true,
+                None,
             )?
         } else {
             let mut last_pct: Option<u8> = None;
@@ -1087,7 +1102,13 @@ fn prepare_from_path(
                     }
                 }
             };
-            extract_archive_with_progress(source_path, &dir, None, false, Some(&mut cb))?
+            extract_archive_capped_core(
+                source_path,
+                &dir,
+                MAX_ARCHIVE_UNCOMPRESSED_BYTES,
+                false,
+                Some(&mut cb),
+            )?
         };
         let declaration = read_package_declaration(&dir)?;
         let mut keys = read_trusted_keys(&root.join(TRUST_FILE))?;

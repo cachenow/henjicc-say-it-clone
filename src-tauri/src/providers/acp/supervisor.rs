@@ -754,7 +754,7 @@ impl AcpRuntime {
         if let Some(worker) = worker {
             if worker.conn.is_alive() && worker.conn.init_info().supports_close {
                 // 在 worker 轮次锁内串行发送 `session/close`，避免与紧随其后的 `session/load` 乱序竞态。
-                tauri::async_runtime::spawn(async move {
+                crate::async_rt::spawn(async move {
                     let _guard = worker.turn_lock.lock().await;
                     if worker.conn.is_alive() {
                         let _ = worker
@@ -844,7 +844,7 @@ impl AcpRuntime {
             sessions.retain(|_, s| !victims.iter().any(|(k, _)| *k == s.worker_key));
         }
         for (_, worker) in victims {
-            tauri::async_runtime::spawn(async move {
+            crate::async_rt::spawn(async move {
                 worker.conn.shutdown().await;
             });
         }

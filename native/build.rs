@@ -84,6 +84,7 @@ fn build_macos_native_bridge() {
         "Metal",
         "ScreenCaptureKit",
         "Vision",
+        "WebKit",
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }

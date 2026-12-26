@@ -8,8 +8,11 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+#[cfg(not(sayit_sdk_host))]
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(not(sayit_sdk_host))]
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -17,30 +20,34 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+#[cfg(not(sayit_sdk_host))]
 use tauri::{AppHandle, Emitter, Manager, State};
+#[cfg(not(sayit_sdk_host))]
 use tauri_plugin_opener::OpenerExt;
 use tokio::io::AsyncWriteExt;
 
 use crate::cancellation::CancellationFlag;
+#[cfg(not(sayit_sdk_host))]
 use crate::state::RuntimeState;
 
+#[cfg(not(sayit_sdk_host))]
 pub(crate) const UPDATER_STATE_CHANGED_EVENT: &str = "updater-state-changed";
 
-pub(crate) const PRODUCT_ID_PRODUCTION: &str = crate::nsh_wire::PRODUCT_ID_PRODUCTION;
-pub(crate) const PRODUCT_ID_NSH_BETA: &str = crate::nsh_wire::NSH_PRODUCT_ID;
+pub const PRODUCT_ID_PRODUCTION: &str = crate::nsh_wire::PRODUCT_ID_PRODUCTION;
+pub const PRODUCT_ID_NSH_BETA: &str = crate::nsh_wire::NSH_PRODUCT_ID;
 
 /// 每个发行产品线独立的更新归属与安装策略，防止测试版下载或启动正式版安装包。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct UpdateProductPolicy {
-    pub(crate) product_id: &'static str,
-    pub(crate) allowed_channels: &'static [&'static str],
-    pub(crate) allowed_asset_prefixes: &'static [&'static str],
-    pub(crate) forbidden_asset_prefixes: &'static [&'static str],
-    pub(crate) install_supported: bool,
+pub struct UpdateProductPolicy {
+    pub product_id: &'static str,
+    pub allowed_channels: &'static [&'static str],
+    pub allowed_asset_prefixes: &'static [&'static str],
+    pub forbidden_asset_prefixes: &'static [&'static str],
+    pub install_supported: bool,
 }
 
 impl UpdateProductPolicy {
-    pub(crate) const PRODUCTION: Self = Self {
+    pub const PRODUCTION: Self = Self {
         product_id: PRODUCT_ID_PRODUCTION,
         allowed_channels: &["stable", "beta"],
         allowed_asset_prefixes: &["SayIt_", "SayIt-", "say-it_", "say-it-"],
@@ -49,7 +56,7 @@ impl UpdateProductPolicy {
     };
 
     /// 原生 NSH 测试版独立身份：尚未建立独立发布通道，底层强制禁用下载与安装，绝不允许回退正式版资产。
-    pub(crate) const NSH_BETA: Self = Self {
+    pub const NSH_BETA: Self = Self {
         product_id: PRODUCT_ID_NSH_BETA,
         allowed_channels: &[crate::nsh_wire::NSH_UPDATER_CHANNEL],
         allowed_asset_prefixes: crate::nsh_wire::NSH_UPDATER_ASSET_PREFIXES,
@@ -57,7 +64,7 @@ impl UpdateProductPolicy {
         install_supported: crate::nsh_wire::NSH_UPDATER_INSTALL_SUPPORTED,
     };
 
-    pub(crate) fn for_nsh_worker(product_id: &str) -> Result<Self, String> {
+    pub fn for_nsh_worker(product_id: &str) -> Result<Self, String> {
         match product_id.trim() {
             PRODUCT_ID_NSH_BETA => Ok(Self::NSH_BETA),
             PRODUCT_ID_PRODUCTION => Err(
@@ -74,7 +81,9 @@ const UPDATER_PUBLIC_KEY_BASE64: &str = "iO29iBDxg1JKC8L5At9Y953MrChEX0sSjdaLZFI
 const MAX_MANIFEST_BYTES: usize = 512 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 1024 * 1024 * 1024;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(120);
+#[cfg(not(sayit_sdk_host))]
 const STARTUP_CHECK_DELAY: Duration = Duration::from_secs(8);
+#[cfg(not(sayit_sdk_host))]
 const BACKGROUND_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 const MANIFEST_SOURCES: &[(&str, &str)] = &[
@@ -90,6 +99,7 @@ const MANIFEST_SOURCES: &[(&str, &str)] = &[
 
 const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &["cnb.cool", "github.com"];
 
+#[cfg_attr(sayit_sdk_host, allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UpdaterPrefs {
     pub(crate) auto_check: bool,
@@ -109,6 +119,7 @@ impl Default for UpdaterPrefs {
     }
 }
 
+#[cfg_attr(sayit_sdk_host, allow(dead_code))]
 pub(crate) fn default_updater_prefs_value() -> Value {
     serde_json::json!({
         "autoCheck": true,
@@ -118,6 +129,7 @@ pub(crate) fn default_updater_prefs_value() -> Value {
     })
 }
 
+#[cfg_attr(sayit_sdk_host, allow(dead_code))]
 pub(crate) fn validate_updater_prefs_patch(value: &Value) -> Result<(), String> {
     let Some(obj) = value.as_object() else {
         return Err("更新设置必须是对象".into());
@@ -152,6 +164,7 @@ pub(crate) fn validate_updater_prefs_patch(value: &Value) -> Result<(), String> 
     Ok(())
 }
 
+#[cfg_attr(sayit_sdk_host, allow(dead_code))]
 fn parse_updater_prefs(value: &Value) -> UpdaterPrefs {
     let auto_check = value
         .get("autoCheck")
@@ -193,7 +206,7 @@ fn parse_updater_prefs(value: &Value) -> UpdaterPrefs {
     }
 }
 
-pub(crate) fn effective_channel(current_version: &str, channel_preference: Option<&str>) -> &'static str {
+pub fn effective_channel(current_version: &str, channel_preference: Option<&str>) -> &'static str {
     match channel_preference {
         Some("stable") => "stable",
         Some("beta") => "beta",
@@ -209,19 +222,20 @@ pub(crate) fn effective_channel(current_version: &str, channel_preference: Optio
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct AvailableUpdate {
-    pub(crate) version: String,
-    pub(crate) tag: String,
-    pub(crate) pub_date: String,
-    pub(crate) prerelease: bool,
-    pub(crate) notes: String,
-    pub(crate) release_url: String,
-    pub(crate) filename: String,
-    pub(crate) size_bytes: u64,
-    pub(crate) sha256: String,
-    pub(crate) urls: Vec<String>,
+pub struct AvailableUpdate {
+    pub version: String,
+    pub tag: String,
+    pub pub_date: String,
+    pub prerelease: bool,
+    pub notes: String,
+    pub release_url: String,
+    pub filename: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub urls: Vec<String>,
 }
 
+#[cfg(not(sayit_sdk_host))]
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UpdaterSnapshot {
@@ -242,12 +256,14 @@ pub(crate) struct UpdaterSnapshot {
     pub(crate) error: Option<String>,
 }
 
+#[cfg(not(sayit_sdk_host))]
 pub(crate) struct UpdaterRuntime {
     inner: Mutex<UpdaterInner>,
     /// 串行化对 `.part` 和安装包目录的磁盘写操作，避免取消后立即重下时与收尾中的旧任务并发写同一文件。
     download_io_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
+#[cfg(not(sayit_sdk_host))]
 impl Default for UpdaterRuntime {
     fn default() -> Self {
         Self {
@@ -257,6 +273,7 @@ impl Default for UpdaterRuntime {
     }
 }
 
+#[cfg(not(sayit_sdk_host))]
 impl UpdaterRuntime {
     pub(crate) fn has_active_download(&self) -> bool {
         self.inner.lock().is_ok_and(|g| {
@@ -265,6 +282,7 @@ impl UpdaterRuntime {
     }
 }
 
+#[cfg(not(sayit_sdk_host))]
 struct UpdaterInner {
     phase: String,
     last_checked_at_ms: Option<u64>,
@@ -281,6 +299,7 @@ struct UpdaterInner {
     cancel_flag: Option<Arc<CancellationFlag>>,
 }
 
+#[cfg(not(sayit_sdk_host))]
 impl Default for UpdaterInner {
     fn default() -> Self {
         Self {
@@ -599,7 +618,7 @@ fn validate_manifest_product(
     Ok(())
 }
 
-pub(crate) fn validate_channel_for_product(
+pub fn validate_channel_for_product(
     channel: &str,
     policy: &UpdateProductPolicy,
 ) -> Result<(), String> {
@@ -614,7 +633,7 @@ pub(crate) fn validate_channel_for_product(
     }
 }
 
-pub(crate) fn validate_installer_asset_for_product(
+pub fn validate_installer_asset_for_product(
     filename: &str,
     expected_ext: &str,
     policy: &UpdateProductPolicy,
@@ -650,7 +669,7 @@ pub(crate) fn validate_installer_asset_for_product(
     Ok(())
 }
 
-pub(crate) fn verify_cached_installer_for_product(
+pub fn verify_cached_installer_for_product(
     updates_dir: &Path,
     filename: &str,
     expected_size: u64,
@@ -717,10 +736,12 @@ fn validate_and_build_available(
     })
 }
 
+#[cfg(not(sayit_sdk_host))]
 fn current_app_version(app: &AppHandle) -> String {
     app.package_info().version.to_string()
 }
 
+#[cfg(not(sayit_sdk_host))]
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -728,6 +749,7 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(not(sayit_sdk_host))]
 fn updates_dir(app: &AppHandle) -> Result<PathBuf, String> {
     crate::application::data_root::data_subdir(app, "updates")
 }
@@ -750,6 +772,7 @@ fn compute_sha256_blocking(path: PathBuf) -> Result<(u64, String), String> {
     Ok((size, format!("{:x}", hasher.finalize())))
 }
 
+#[cfg(not(sayit_sdk_host))]
 fn read_prefs_from_state(state: &RuntimeState) -> UpdaterPrefs {
     state
         .app_settings
@@ -758,6 +781,7 @@ fn read_prefs_from_state(state: &RuntimeState) -> UpdaterPrefs {
         .unwrap_or_default()
 }
 
+#[cfg(not(sayit_sdk_host))]
 fn build_snapshot(app: &AppHandle, state: &RuntimeState) -> Result<UpdaterSnapshot, String> {
     let current_version = current_app_version(app);
     let prefs = read_prefs_from_state(state);
@@ -789,6 +813,7 @@ fn build_snapshot(app: &AppHandle, state: &RuntimeState) -> Result<UpdaterSnapsh
     })
 }
 
+#[cfg(not(sayit_sdk_host))]
 fn emit_snapshot(app: &AppHandle, state: &RuntimeState) -> Result<UpdaterSnapshot, String> {
     let snapshot = build_snapshot(app, state)?;
     let _ = app.emit(UPDATER_STATE_CHANGED_EVENT, &snapshot);
@@ -906,11 +931,13 @@ async fn fetch_verified_manifest() -> Result<ManifestFetchOutcome, String> {
     Err(format!("检查更新失败，无法连接更新服务器（{}）", errors.join("；")))
 }
 
+#[cfg(not(sayit_sdk_host))]
 enum EvaluatedUpdate {
     UpToDate { source: Option<&'static str> },
     Available { source: &'static str, available: AvailableUpdate, ready_path: Option<PathBuf> },
 }
 
+#[cfg(not(sayit_sdk_host))]
 async fn evaluate_check(
     app: &AppHandle,
     current_version: &str,
@@ -960,6 +987,7 @@ async fn evaluate_check(
     })
 }
 
+#[cfg(not(sayit_sdk_host))]
 async fn run_check_for_updates(app: &AppHandle, manual: bool) -> Result<UpdaterSnapshot, String> {
     let state = app.state::<RuntimeState>();
     let current_version = current_app_version(app);
@@ -1195,6 +1223,7 @@ where
     Err("断点续传失败".into())
 }
 
+#[cfg(not(sayit_sdk_host))]
 async fn download_from_url(
     app: &AppHandle,
     task_id: u64,
@@ -1247,6 +1276,7 @@ fn prune_other_installers(dir: &Path, keep_filename: &str) {
     }
 }
 
+#[cfg(not(sayit_sdk_host))]
 fn finish_download_if_owner<F>(app: &AppHandle, state: &RuntimeState, task_id: u64, apply: F)
 where
     F: FnOnce(&mut UpdaterInner),
@@ -1271,6 +1301,7 @@ where
     }
 }
 
+#[cfg(not(sayit_sdk_host))]
 async fn run_download_task(
     app: AppHandle,
     task_id: u64,
@@ -1431,6 +1462,7 @@ async fn run_download_task(
     });
 }
 
+#[cfg(not(sayit_sdk_host))]
 #[tauri::command]
 pub(crate) fn get_updater_status(
     app: AppHandle,
@@ -1439,6 +1471,7 @@ pub(crate) fn get_updater_status(
     build_snapshot(&app, &state)
 }
 
+#[cfg(not(sayit_sdk_host))]
 #[tauri::command]
 pub(crate) async fn check_for_updates(
     app: AppHandle,
@@ -1447,6 +1480,7 @@ pub(crate) async fn check_for_updates(
     run_check_for_updates(&app, manual.unwrap_or(true)).await
 }
 
+#[cfg(not(sayit_sdk_host))]
 #[tauri::command]
 pub(crate) fn download_app_update(
     app: AppHandle,
@@ -1498,6 +1532,7 @@ pub(crate) fn download_app_update(
     Ok(snapshot)
 }
 
+#[cfg(not(sayit_sdk_host))]
 #[tauri::command]
 pub(crate) fn cancel_app_update_download(
     app: AppHandle,
@@ -1522,6 +1557,7 @@ pub(crate) fn cancel_app_update_download(
     emit_snapshot(&app, &state)
 }
 
+#[cfg(not(sayit_sdk_host))]
 #[tauri::command]
 pub(crate) fn dismiss_app_update_prompt(
     app: AppHandle,
@@ -1540,6 +1576,7 @@ pub(crate) fn dismiss_app_update_prompt(
     emit_snapshot(&app, &state)
 }
 
+#[cfg(not(sayit_sdk_host))]
 #[tauri::command]
 pub(crate) async fn install_app_update(app: AppHandle) -> Result<(), String> {
     let state = app.state::<RuntimeState>();
@@ -1579,6 +1616,7 @@ pub(crate) async fn install_app_update(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(sayit_sdk_host))]
 #[tauri::command]
 pub(crate) fn reveal_app_update_file(
     app: AppHandle,
@@ -1604,6 +1642,7 @@ pub(crate) fn reveal_app_update_file(
 }
 
 /// 通知前端更新设置变化；切换通道时先清空旧通道的检查结果，避免广播旧版本误弹窗。
+#[cfg(not(sayit_sdk_host))]
 pub(crate) fn notify_prefs_changed(app: &AppHandle, state: &RuntimeState, channel_changed: bool) {
     if channel_changed {
         if let Ok(mut guard) = state.updater_runtime.inner.lock() {
@@ -1627,6 +1666,7 @@ pub(crate) fn notify_prefs_changed(app: &AppHandle, state: &RuntimeState, channe
 }
 
 /// 供系统托盘菜单展示的聚合更新摘要（不发网络请求、不阻塞）。
+#[cfg(not(sayit_sdk_host))]
 pub(crate) fn tray_update_summary(state: &RuntimeState) -> Option<String> {
     let prefs = read_prefs_from_state(state);
     let app_version = state.updater_runtime.inner.lock().ok().and_then(|guard| {
@@ -1685,7 +1725,7 @@ pub(crate) fn tray_update_summary(state: &RuntimeState) -> Option<String> {
     }
 }
 
-pub(crate) enum StandaloneCheckOutcome {
+pub enum StandaloneCheckOutcome {
     UpToDate {
         source: Option<String>,
     },
@@ -1696,7 +1736,7 @@ pub(crate) enum StandaloneCheckOutcome {
     },
 }
 
-pub(crate) async fn check_for_updates_standalone(
+pub async fn check_for_updates_standalone(
     policy: &UpdateProductPolicy,
     current_version: &str,
     channel_pref: Option<&str>,
@@ -1766,7 +1806,7 @@ pub(crate) async fn check_for_updates_standalone(
     })
 }
 
-pub(crate) async fn download_update_standalone(
+pub async fn download_update_standalone(
     policy: &UpdateProductPolicy,
     available: &AvailableUpdate,
     updates_dir: &Path,
@@ -1880,7 +1920,7 @@ pub(crate) async fn download_update_standalone(
     Err(format!("下载安装包失败（{}）", last_errors.join("；")))
 }
 
-pub(crate) fn verify_and_launch_installer(
+pub fn verify_and_launch_installer(
     updates_dir: &Path,
     filename: &str,
     expected_size: u64,
@@ -1895,7 +1935,7 @@ pub(crate) fn verify_and_launch_installer(
     )
 }
 
-pub(crate) fn verify_and_launch_installer_for_product(
+pub fn verify_and_launch_installer_for_product(
     policy: &UpdateProductPolicy,
     updates_dir: &Path,
     filename: &str,
@@ -1941,6 +1981,7 @@ pub(crate) fn verify_and_launch_installer_for_product(
 }
 
 /// 供测试和启动延迟检查使用。
+#[cfg(not(sayit_sdk_host))]
 pub(crate) fn schedule_startup_check(app: AppHandle) {
     #[cfg(feature = "performance-acceptance")]
     {

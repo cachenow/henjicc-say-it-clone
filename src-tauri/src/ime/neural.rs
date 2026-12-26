@@ -11,12 +11,13 @@ use msime_onnx_rerank::{OnnxScorer, SharedOnnxScorer};
 
 use super::dictionary;
 
-pub(crate) struct Model {
-    pub(crate) tier: &'static str,
+pub struct Model {
+    pub tier: &'static str,
     scorer: Arc<Mutex<OnnxScorer>>,
 }
 
 impl Model {
+    #[cfg(not(sayit_sdk_host))]
     pub(super) async fn prepare(
         app: &tauri::AppHandle,
         cancel: &tokio_util::sync::CancellationToken,
@@ -26,7 +27,7 @@ impl Model {
         Self::prepare_in(&root, cancel).await
     }
 
-    pub(crate) async fn prepare_in(
+    pub async fn prepare_in(
         root: &Path,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<Self, String> {

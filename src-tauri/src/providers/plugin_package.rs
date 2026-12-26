@@ -7,16 +7,18 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+#[cfg(not(sayit_sdk_host))]
 use tauri::Emitter;
 use uuid::Uuid;
 use zip::ZipArchive;
 
+#[cfg(not(sayit_sdk_host))]
+use super::plugin::{plugin_staging_dir, plugins_dir, ModelPackManifest};
 use super::plugin::{
-    plugin_staging_dir, plugins_dir, safe_model_file_path, validate_plugin_dir, ModelPackManifest, PluginManifest,
-    PluginSignatureManifest,
+    safe_model_file_path, validate_plugin_dir, PluginManifest, PluginSignatureManifest,
 };
 
-pub(crate) mod native;
+pub mod native;
 
 const TRUST_FILE: &str = "trusted-plugin-keys.json";
 pub const SAYIT_PACKAGE_EXTENSION: &str = "sayit";
@@ -113,6 +115,7 @@ const OFFICIAL_SIGNING_KEYS: &[(&str, &str)] = &[(
     "qsVqQy5sxJD6mWhifFug9+jApMdn0ifdecnLzJvRdfo=",
 )];
 
+#[cfg(not(sayit_sdk_host))]
 pub fn load_trusted_keys(app: &tauri::AppHandle) -> Result<HashMap<String, String>, String> {
     read_trusted_keys(&crate::application::data_root::data_file(app, TRUST_FILE)?)
 }
@@ -325,6 +328,7 @@ pub(crate) fn ensure_model_pack_installable(manifest: &PluginManifest) -> Result
     Ok(())
 }
 
+#[cfg(not(sayit_sdk_host))]
 pub fn install_from_directory(
     app: &tauri::AppHandle,
     source: &Path,
@@ -337,6 +341,7 @@ pub fn install_from_directory(
 /// `take_source` 为真时安装源是本模块自己解包出来的暂存目录：直接挪过去用，不再复制和重复校验。
 #[derive(Clone, Copy)]
 enum InstallHome<'a> {
+    #[cfg(not(sayit_sdk_host))]
     Desktop(&'a tauri::AppHandle),
     Native(&'a Path),
 }
@@ -358,6 +363,7 @@ fn install_from_directory_inner(
     ensure_model_pack_installable(&manifest)?;
     ensure_no_native_files(&source)?;
     let trust_file = match home {
+        #[cfg(not(sayit_sdk_host))]
         InstallHome::Desktop(app) => crate::application::data_root::data_file(app, TRUST_FILE)?,
         InstallHome::Native(root) => {
             if manifest.runtime.kind != "javascript" || manifest.model_pack.is_some() {
@@ -395,6 +401,7 @@ fn install_from_directory_inner(
                 ));
             }
             trusted.insert(signature.key_id.clone(), signature.public_key.clone());
+            #[cfg(not(sayit_sdk_host))]
             if matches!(home, InstallHome::Desktop(_)) {
                 save_trusted_keys(&trust_file, &trusted)?;
             }
@@ -403,6 +410,7 @@ fn install_from_directory_inner(
     }
 
     let (plugins, staging) = match home {
+        #[cfg(not(sayit_sdk_host))]
         InstallHome::Desktop(app) => (plugins_dir(app)?, plugin_staging_dir(app)?),
         InstallHome::Native(root) => (root.join("plugins"), root.join("plugin-staging")),
     };
@@ -453,6 +461,7 @@ fn install_from_directory_inner(
         }
         return Err(format!("启用新插件失败：{error}"));
     }
+    #[cfg(not(sayit_sdk_host))]
     if let (InstallHome::Desktop(app), Some(pack)) = (home, &staged_manifest.model_pack) {
         if let Err(error) = install_model_files(app, &target, &staged_manifest.id, pack) {
             let _ = std::fs::remove_dir_all(&target);
@@ -488,6 +497,7 @@ fn install_from_directory_inner(
     })
 }
 
+#[cfg(not(sayit_sdk_host))]
 fn verify_official_archive(
     app: &tauri::AppHandle,
     source: &Path,
@@ -530,6 +540,7 @@ fn verify_official_archive(
     result
 }
 
+#[cfg(not(sayit_sdk_host))]
 pub fn verify_official_model_pack_archive(
     app: &tauri::AppHandle,
     source: &Path,
@@ -546,6 +557,7 @@ pub fn verify_official_model_pack_archive(
     )
 }
 
+#[cfg(not(sayit_sdk_host))]
 pub fn verify_official_provider_plugin_archive(
     app: &tauri::AppHandle,
     source: &Path,
@@ -562,6 +574,7 @@ pub fn verify_official_provider_plugin_archive(
     )
 }
 
+#[cfg(not(sayit_sdk_host))]
 pub fn install_from_path(
     app: &tauri::AppHandle,
     source: &Path,
@@ -605,6 +618,7 @@ fn archive_stamp(source: &Path) -> Result<String, String> {
     Ok(format!("{}-{}", metadata.len(), modified.as_nanos()))
 }
 
+#[cfg(not(sayit_sdk_host))]
 pub fn preview_from_path(app: &tauri::AppHandle, source: &Path) -> Result<PackagePreview, String> {
     let source = source
         .canonicalize()
@@ -720,6 +734,7 @@ fn missing_model_pack_weight_bytes(
     missing
 }
 
+#[cfg(not(sayit_sdk_host))]
 fn dispatch_sayit_package(
     root: &Path,
     app: &tauri::AppHandle,
@@ -783,34 +798,25 @@ struct ExtractedArchive {
 }
 
 /// 返回解包摘要（是否有条目因 `skip_large_files` 被跳过，以及压缩包内全部非目录文件条目）。
+#[cfg(not(sayit_sdk_host))]
 fn extract_archive(
     archive_path: &Path,
     destination: &Path,
     app: Option<&tauri::AppHandle>,
     skip_large_files: bool,
 ) -> Result<ExtractedArchive, String> {
-    extract_archive_with_progress(archive_path, destination, app, skip_large_files, None)
-}
-
-fn extract_archive_with_progress(
-    archive_path: &Path,
-    destination: &Path,
-    app: Option<&tauri::AppHandle>,
-    skip_large_files: bool,
-    on_progress: Option<&mut dyn FnMut(u64, u64)>,
-) -> Result<ExtractedArchive, String> {
-    extract_archive_capped_with_progress(
+    extract_archive_capped(
         archive_path,
         destination,
         app,
         MAX_ARCHIVE_UNCOMPRESSED_BYTES,
         skip_large_files,
-        on_progress,
     )
 }
 
 /// 解包实现。上限做成参数而不是直接读常量，测试才能用一个小额度真实跑到写入上限
 /// 那条分支上——4 GB 的用例没法在测试里跑。
+#[cfg(not(sayit_sdk_host))]
 fn extract_archive_capped(
     archive_path: &Path,
     destination: &Path,
@@ -818,20 +824,31 @@ fn extract_archive_capped(
     max_uncompressed_bytes: u64,
     skip_large_files: bool,
 ) -> Result<ExtractedArchive, String> {
-    extract_archive_capped_with_progress(
+    let mut emit_cb = |extracted_bytes: u64, total_bytes: u64| {
+        if let Some(app) = app {
+            let _ = app.emit(
+                "plugin-install-progress",
+                serde_json::json!({
+                    "sourcePath": archive_path.to_string_lossy(),
+                    "extractedBytes": extracted_bytes,
+                    "totalBytes": total_bytes
+                }),
+            );
+        }
+    };
+    let on_progress: Option<&mut dyn FnMut(u64, u64)> = app.map(|_| &mut emit_cb as &mut dyn FnMut(u64, u64));
+    extract_archive_capped_core(
         archive_path,
         destination,
-        app,
         max_uncompressed_bytes,
         skip_large_files,
-        None,
+        on_progress,
     )
 }
 
-fn extract_archive_capped_with_progress(
+fn extract_archive_capped_core(
     archive_path: &Path,
     destination: &Path,
-    app: Option<&tauri::AppHandle>,
     max_uncompressed_bytes: u64,
     skip_large_files: bool,
     mut on_progress: Option<&mut dyn FnMut(u64, u64)>,
@@ -928,16 +945,6 @@ fn extract_archive_capped_with_progress(
                 .write_all(&buffer[..count])
                 .map_err(|error| error.to_string())?;
             hasher.update(&buffer[..count]);
-            if let Some(app) = app {
-                let _ = app.emit(
-                    "plugin-install-progress",
-                    serde_json::json!({
-                        "sourcePath": archive_path.to_string_lossy(),
-                        "extractedBytes": extracted_bytes,
-                        "totalBytes": declared_size
-                    }),
-                );
-            }
             if let Some(cb) = on_progress.as_deref_mut() {
                 cb(extracted_bytes, declared_size);
             }
@@ -946,15 +953,8 @@ fn extract_archive_capped_with_progress(
         drop(output);
         super::model_download::record_sha256(&target, format!("{:x}", hasher.finalize()));
     }
-    if let Some(app) = app {
-        let _ = app.emit(
-            "plugin-install-progress",
-            serde_json::json!({
-                "sourcePath": archive_path.to_string_lossy(),
-                "extractedBytes": declared_size,
-                "totalBytes": declared_size
-            }),
-        );
+    if let Some(cb) = on_progress.as_deref_mut() {
+        cb(declared_size, declared_size);
     }
     Ok(ExtractedArchive {
         skipped_large_files: skipped,
@@ -962,6 +962,7 @@ fn extract_archive_capped_with_progress(
     })
 }
 
+#[cfg(not(sayit_sdk_host))]
 pub fn uninstall(app: &tauri::AppHandle, plugin_id: &str) -> Result<(), String> {
     remove_plugin_dir(&plugins_dir(app)?, plugin_id, None)?;
     remove_extra_files(app, plugin_id)
@@ -985,6 +986,7 @@ fn remove_plugin_dir(plugins: &Path, plugin_id: &str, expected_version: Option<&
     Ok(())
 }
 
+#[cfg(not(sayit_sdk_host))]
 fn remove_extra_files(app: &tauri::AppHandle, plugin_id: &str) -> Result<(), String> {
     let model_dir = super::model_download::models_dir(app)?.join(plugin_id);
     if model_dir.exists() {
@@ -1099,6 +1101,7 @@ fn model_root_for(plugin_root: &Path, plugin_id: &str) -> PathBuf {
         .join(plugin_id)
 }
 
+#[cfg(not(sayit_sdk_host))]
 fn install_model_files(
     app: &tauri::AppHandle,
     plugin_root: &Path,
@@ -1314,7 +1317,7 @@ fn copy_directory(source: &Path, target: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(sayit_sdk_host)))]
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
@@ -1346,6 +1349,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(not(sayit_sdk_host))]
     #[test]
     fn rejects_native_executable_in_archive() {
         let root = std::env::temp_dir().join(format!("sayit-plugin-archive-{}", Uuid::new_v4()));
@@ -1427,6 +1431,7 @@ mod tests {
     /// 4 GB 预检查只看 `entry.size()`，也就是攻击者自己填的数字，所以必须由写入
     /// 循环自己数字节。这段解包发生在**预览**阶段、用户点安装之前且无法中断，
     /// 没有写入上限就意味着拖进一个 .sayit 就能写满磁盘。
+    #[cfg(not(sayit_sdk_host))]
     #[test]
     fn extraction_stops_when_real_bytes_exceed_the_declared_size() {
         const REAL_SIZE: usize = 999_983;
@@ -1481,6 +1486,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(not(sayit_sdk_host))]
     #[test]
     fn rejects_archive_path_escape() {
         let root = std::env::temp_dir().join(format!("sayit-plugin-archive-{}", Uuid::new_v4()));
